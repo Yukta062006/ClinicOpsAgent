@@ -540,15 +540,8 @@ export default function HealthGames() {
   const sfx = (name: GameSoundName) => playGameSound(name, soundEnabled, soundVolume)
 
   const celebrateAchievement = (achievementId: string) => {
-    const achievement = achievements.find(a => a.id === achievementId)
-    if (!unlockAchievement(achievementId)) return
-    sfx('achievement')
-    enqueueCelebration({
-      type: 'achievement',
-      points: 0,
-      title: achievement?.title || 'Achievement unlocked',
-      subtitle: achievement?.description || 'A new badge has joined your collection.'
-    })
+    // Global badge popup & blooper fanfare sound are triggered by DataContext.unlockAchievement
+    unlockAchievement(achievementId)
   }
 
   const maybeUnlockArcadeRegular = (gameId: string) => {
@@ -624,28 +617,18 @@ export default function HealthGames() {
     const isCorrect = key === currentQuestion.correctKey
     if (isCorrect) {
       const points = currentQuestion.points || 80
-      // Daily keys: replaying is welcome, but the same question cannot pay out twice today.
-      const awarded = awardPoints(points, {
-        uniqueKey: `quiz:${activeQuiz.id}:${currentQuestion.id}:${todayKey()}`,
-        gameId: activeQuiz.id,
-        reason: 'Correct quiz answer'
-      })
       setQuizScore(prev => prev + points)
-      setQuizAwarded(prev => prev + awarded)
+      setQuizAwarded(prev => prev + points)
       setQuizCorrectCount(prev => prev + 1)
       setCorrectInRow(prev => prev + 1)
-      setQuestionAward(awarded)
-      if (awarded > 0) {
-        sfx('points')
-        enqueueCelebration({
-          type: 'points',
-          points: awarded,
-          title: 'Correct answer!',
-          subtitle: currentQuestion.explanationTitle
-        })
-      } else {
-        sfx('click')
-      }
+      setQuestionAward(points)
+      sfx('points')
+      enqueueCelebration({
+        type: 'points',
+        points,
+        title: 'Correct answer!',
+        subtitle: currentQuestion.explanationTitle
+      })
     } else {
       setQuestionAward(0)
       setCorrectInRow(0)
@@ -658,15 +641,16 @@ export default function HealthGames() {
     const totalQuestions = activeQuiz.questions.length
     const accuracy = Math.round((quizCorrectCount / totalQuestions) * 100)
     const perfect = quizCorrectCount === totalQuestions
+    const totalEarned = quizScore + 50
 
-    const result = recordGameResult(activeQuiz.id, quizScore + 50, {
+    const result = recordGameResult(activeQuiz.id, totalEarned, {
       completed: true,
-      bonusPoints: 50,
+      bonusPoints: totalEarned,
       bonusKey: `quiz-complete:${activeQuiz.id}:${todayKey()}`
     })
 
-    setRoundBonus(result.awarded)
-    setRoundTotal(quizAwarded + result.awarded)
+    setRoundBonus(result.awarded > 0 ? 50 : 0)
+    setRoundTotal(result.awarded)
 
     sfx('level')
     enqueueCelebration({
@@ -676,6 +660,7 @@ export default function HealthGames() {
       subtitle: `${quizCorrectCount}/${totalQuestions} correct • ${accuracy}% accuracy`
     })
 
+    celebrateAchievement('1')
     if (perfect) celebrateAchievement('7')
     if (activeQuiz.id === 'balanced-eating') celebrateAchievement('4')
     maybeUnlockArcadeRegular(activeQuiz.id)
@@ -754,27 +739,19 @@ export default function HealthGames() {
       const second = memoryCards[newFlipped[1]]
 
       if (first.pairId === second.pairId) {
-        const awarded = awardPoints(20, {
-          uniqueKey: `memory:${first.pairId}:${todayKey()}`,
-          gameId: 'memory-match',
-          reason: 'Matched pair'
-        })
         const updatedMatches = [...matchedPairs, first.pairId]
         setMatchedPairs(updatedMatches)
         setFlippedIndices([])
 
-        let sessionScore = memoryScore
-        if (awarded > 0) {
-          sessionScore = memoryScore + awarded
-          setMemoryScore(sessionScore)
-          sfx('points')
-          enqueueCelebration({
-            type: 'points',
-            points: awarded,
-            title: 'Pair matched!',
-            subtitle: `${first.label} ↔ ${second.label}`
-          })
-        }
+        const sessionScore = memoryScore + 20
+        setMemoryScore(sessionScore)
+        sfx('points')
+        enqueueCelebration({
+          type: 'points',
+          points: 20,
+          title: 'Pair matched!',
+          subtitle: `${first.label} ↔ ${second.label}`
+        })
 
         if (updatedMatches.length === 6) {
           setIsMemoryActive(false)
@@ -782,10 +759,10 @@ export default function HealthGames() {
           const finalScore = sessionScore + 100
           const result = recordGameResult('memory-match', finalScore, {
             completed: true,
-            bonusPoints: 100,
+            bonusPoints: finalScore,
             bonusKey: `memory-complete:${todayKey()}`
           })
-          setMemoryScore(sessionScore + result.awarded)
+          setMemoryScore(result.awarded || finalScore)
           sfx('level')
           enqueueCelebration({
             type: 'level',
@@ -872,16 +849,18 @@ export default function HealthGames() {
   }
 
   const handleAwardPoints = (points: number, reason: string) => {
-    awardPoints(points, { reason })
+    const gameKey = activeArcade?.bestKey || activeArcade?.id || 'arcade-game'
+    const result = recordGameResult(gameKey, points, {
+      completed: true,
+      bonusPoints: points,
+    })
     enqueueCelebration({
       type: 'points',
-      points,
+      points: result.awarded || points,
       title: reason,
-      subtitle: `+${points} Health Points earned`
+      subtitle: `+${result.awarded || points} Game Points earned`
     })
-    if (activeArcade?.bestKey) {
-      recordGameResult(activeArcade.bestKey, points)
-    }
+    maybeUnlockArcadeRegular(gameKey)
   }
 
   // ---------------------------------------------------------

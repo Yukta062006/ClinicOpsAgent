@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react'
-import { useLocation } from 'react-router-dom'
+import { useLocation, useNavigate } from 'react-router-dom'
 import { 
   UserPlusIcon, 
   MagnifyingGlassIcon, 
@@ -23,17 +23,31 @@ import {
   QueueListIcon
 } from '@heroicons/react/24/outline'
 import { motion, AnimatePresence } from 'framer-motion'
-import { useData } from '../context/DataContext'
+import {
+  useData,
+  formatAppointmentStatusLabel,
+  formatAppointmentTime12h,
+  to24hTime,
+} from '../context/DataContext'
+import { DoctorSlot } from '../utils/api'
+import { TriageLevel, getTriageBadgeMeta } from '../utils/triage'
 import { announcePatientCalling, stopAnnouncement, replayLastAnnouncement } from '../utils/speechAnnouncer'
 
 export default function FrontDesk() {
   const location = useLocation()
+  const navigate = useNavigate()
   const { 
     patients, 
-    addPatient, 
+    doctors,
+    dashboardStats,
+    user,
+    registerWalkInPatient,
     appointments, 
+    addAppointment,
     updateAppointment, 
     rescheduleAppointment,
+    updateAppointmentTriage,
+    getDoctorAvailability,
     cancelAppointment,
     checkInPatient,
     callNextPatient,
@@ -42,7 +56,6 @@ export default function FrontDesk() {
     callAgainPatient,
     returnToWaiting,
     moveQueuePosition,
-    reactivateAppointment,
     queueAuditHistory,
     soundEnabled,
     toggleSound,
@@ -64,41 +77,155 @@ export default function FrontDesk() {
   const [showRequeueModal, setShowRequeueModal] = useState<{ isOpen: boolean; item: any; note: string } | null>(null)
   const [showAuditModal, setShowAuditModal] = useState(false)
   const [activeMenuId, setActiveMenuId] = useState<string | null>(null)
-  const [activeCalledItem, setActiveCalledItem] = useState<{ token: string; name: string; room: string } | null>(() => {
-    const called = queue.find(q => q.status === 'called')
-    return called ? { token: called.token, name: called.patientName, room: called.room || 'Room 02' } : null
-  })
+  const [activeCalledItem, setActiveCalledItem] = useState<{ token: string; name: string; room: string } | null>(null)
   const [selectedVisit, setSelectedVisit] = useState<any | null>(null)
   const [showPrintModal, setShowPrintModal] = useState<any | null>(null)
   const [showNewApptModal, setShowNewApptModal] = useState(false)
-  const [notification, setNotification] = useState<string | null>(null)
+  const [showReportModal, setShowReportModal] = useState(false)
+  const [notification, setNotification] = useState<{ text: string; isError?: boolean } | null>(null)
+
+  const todayStr = new Date().toISOString().split('T')[0]
+
+  // Multi-facet Appointment Filters
+  const [apptDateFilter, setApptDateFilter] = useState<string>('')
+  const [apptDoctorFilter, setApptDoctorFilter] = useState<string>('all')
+  const [apptDepartmentFilter, setApptDepartmentFilter] = useState<string>('all')
+  const [apptStatusFilter, setApptStatusFilter] = useState<string>('all')
+
+  // New Appointment Modal State
+  const [patientPickerSearch, setPatientPickerSearch] = useState('')
+  const [newApptPatientId, setNewApptPatientId] = useState('')
+  const [newApptDoctorId, setNewApptDoctorId] = useState('')
+  const [newApptDate, setNewApptDate] = useState(todayStr)
+  const [newApptTime, setNewApptTime] = useState('11:30')
+  const [newApptType, setNewApptType] = useState('Follow-up Consultation')
+  const [newApptReason, setNewApptReason] = useState('')
+  const [newApptTriage, setNewApptTriage] = useState<TriageLevel>('routine')
+  const [newApptSymptoms, setNewApptSymptoms] = useState('')
+  const [newApptDuration, setNewApptDuration] = useState('1–3 days')
+  const [newApptSlots, setNewApptSlots] = useState<DoctorSlot[]>([])
+  const [newApptBusy, setNewApptBusy] = useState(false)
+  const [newApptError, setNewApptError] = useState('')
+
+  // Visit Edit / Reschedule / Cancel Confirmation State
+  const [isEditingSelectedVisit, setIsEditingSelectedVisit] = useState(false)
+  const [confirmCancelVisit, setConfirmCancelVisit] = useState(false)
+  const [editVisitForm, setEditVisitForm] = useState({
+    doctorId: '',
+    date: '',
+    time: '',
+    type: '',
+    room: '',
+    notes: '',
+    triageLevel: 'routine' as TriageLevel,
+    triageNotes: '',
+  })
+  const [editVisitSlots, setEditVisitSlots] = useState<DoctorSlot[]>([])
+  const [editVisitBusy, setEditVisitBusy] = useState(false)
+  const [editVisitError, setEditVisitError] = useState('')
 
   // Registration Form State
   const [regForm, setRegForm] = useState({
-    name: 'Aisha Hassan',
-    dob: '1992-06-18',
+    name: '',
+    dob: '',
     gender: 'Female',
-    phone: '+91 98201 45890',
-    email: 'aisha.hassan@example.in',
-    address: 'Flat 12, Hill Road, Bandra West, Mumbai 400050',
-    emergencyContact: '+91 98201 99887 (Husband)',
+    phone: '',
+    email: '',
+    address: '',
+    emergencyContact: '',
     bloodGroup: 'B+',
     abhaId: '',
     aadhaar: '',
     pan: '',
     visitType: 'New patient consultation',
-    doctor: 'Dr. Daniel Kim',
-    time: '10:15 AM',
+    doctorId: '',
+    time: '10:15',
+    triageLevel: 'routine' as TriageLevel,
     consent: true
   })
+  const [regBusy, setRegBusy] = useState(false)
+  const [regError, setRegError] = useState('')
+
+  useEffect(() => {
+    const called = queue.find(q => q.status === 'called')
+    setActiveCalledItem(called ? { token: called.token, name: called.patientName, room: called.room || 'Room 02' } : null)
+  }, [queue])
+
+  useEffect(() => {
+    if (!newApptPatientId && patients.length > 0) setNewApptPatientId(patients[0].id)
+  }, [patients, newApptPatientId])
+
+  useEffect(() => {
+    if (doctors.length > 0) {
+      if (!newApptDoctorId) setNewApptDoctorId(doctors[0].id)
+      if (!regForm.doctorId) setRegForm(prev => ({ ...prev, doctorId: doctors[0].id }))
+    }
+  }, [doctors, newApptDoctorId, regForm.doctorId])
+
+  useEffect(() => {
+    if (!showNewApptModal || !newApptDoctorId || !newApptDate || typeof getDoctorAvailability !== 'function') return
+    let cancelled = false
+    getDoctorAvailability(newApptDoctorId, newApptDate)
+      .then((res) => {
+        if (!cancelled && res.success && Array.isArray(res.data?.slots)) {
+          setNewApptSlots(res.data.slots)
+        } else if (!cancelled) {
+          setNewApptSlots([])
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setNewApptSlots([])
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [showNewApptModal, newApptDoctorId, newApptDate])
+
+  useEffect(() => {
+    if (!selectedVisit) {
+      setIsEditingSelectedVisit(false)
+      setConfirmCancelVisit(false)
+      setEditVisitError('')
+      return
+    }
+    setEditVisitForm({
+      doctorId: selectedVisit.doctorId || doctors[0]?.id || '',
+      date: selectedVisit.date || todayStr,
+      time: selectedVisit.rawTime || '10:00',
+      type: selectedVisit.type || 'Consultation',
+      room: selectedVisit.room || 'Room 02',
+      notes: selectedVisit.notes || selectedVisit.reason || '',
+      triageLevel: (selectedVisit.triageLevel || 'routine') as TriageLevel,
+      triageNotes: selectedVisit.triageNotes || '',
+    })
+  }, [selectedVisit, doctors, todayStr])
+
+  useEffect(() => {
+    if (!isEditingSelectedVisit || !editVisitForm.doctorId || !editVisitForm.date || typeof getDoctorAvailability !== 'function') return
+    let cancelled = false
+    getDoctorAvailability(editVisitForm.doctorId, editVisitForm.date, selectedVisit?.id)
+      .then((res) => {
+        if (!cancelled && res.success && Array.isArray(res.data?.slots)) {
+          setEditVisitSlots(res.data.slots)
+        } else if (!cancelled) {
+          setEditVisitSlots([])
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setEditVisitSlots([])
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [isEditingSelectedVisit, editVisitForm.doctorId, editVisitForm.date, selectedVisit?.id])
 
   // Quick helper to show toast notifications
-  const notify = (msg: string) => {
-    setNotification(msg)
-    setTimeout(() => setNotification(null), 4000)
+  const notify = (msg: string, isError: boolean = false) => {
+    setNotification({ text: msg, isError })
+    setTimeout(() => setNotification(null), 4500)
   }
 
-  // Handle URL query parameters from sidebar navigation
+  // Handle URL query parameters from sidebar navigation (once per action, not on 4s polling)
   useEffect(() => {
     const params = new URLSearchParams(location.search)
     const tabParam = params.get('tab')
@@ -108,37 +235,54 @@ export default function FrontDesk() {
       setActiveTab(tabParam)
     }
 
+    if (!actionParam) return
+
     if (actionParam === 'register') {
-      // Focus registration area
       const regSection = document.getElementById('new-patient-registration')
       if (regSection) regSection.scrollIntoView({ behavior: 'smooth' })
       notify('New Patient Registration workspace active.')
     } else if (actionParam === 'search') {
       const searchInput = document.querySelector('input[placeholder*="Search"]') as HTMLInputElement
       if (searchInput) searchInput.focus()
+    } else if (actionParam === 'checkin') {
+      setViewMode('appointments')
+      setActiveTab('upcoming')
     } else if (actionParam === 'reports') {
-      if (appointments.length > 0) {
-        setShowPrintModal(appointments[0])
-      }
+      setViewMode('appointments')
+      setShowReportModal(true)
     }
-  }, [location.search, appointments])
 
-  // Filter appointments
+    params.delete('action')
+    const remainingSearch = params.toString()
+    navigate(
+      { pathname: location.pathname, search: remainingSearch ? `?${remainingSearch}` : '' },
+      { replace: true }
+    )
+  }, [location.search, location.pathname, navigate])
+
+  // Filter appointments using canonical statuses + date, doctor, department filters
   const filteredVisits = appointments.filter(apt => {
     const docName = apt.doctorName || (apt as any).doctor || ''
+    const deptName = apt.department || apt.doctorSpecialty || apt.type || ''
     const matchesSearch = 
+      !searchQuery.trim() ||
       apt.patientName.toLowerCase().includes(searchQuery.toLowerCase()) ||
       docName.toLowerCase().includes(searchQuery.toLowerCase()) ||
-      apt.id.toLowerCase().includes(searchQuery.toLowerCase())
+      apt.id.toLowerCase().includes(searchQuery.toLowerCase()) ||
+      (apt.token || '').toLowerCase().includes(searchQuery.toLowerCase())
 
     if (!matchesSearch) return false
+    if (apptDateFilter && apt.date !== apptDateFilter) return false
+    if (apptDoctorFilter !== 'all' && apt.doctorId !== apptDoctorFilter) return false
+    if (apptDepartmentFilter !== 'all' && !deptName.toLowerCase().includes(apptDepartmentFilter.toLowerCase())) return false
 
     const st = (apt.status || '').toLowerCase()
+    if (apptStatusFilter !== 'all' && st !== apptStatusFilter) return false
     if (activeTab === 'arrived') {
-      return st === 'checked in' || st === 'arrived' || st === 'in-progress' || st === 'confirmed'
+      return st === 'checked-in' || st === 'in-progress'
     }
     if (activeTab === 'upcoming') {
-      return st === 'scheduled' || st === 'expected'
+      return st === 'scheduled' || st === 'confirmed'
     }
     return true
   })
@@ -175,48 +319,58 @@ export default function FrontDesk() {
   // Next patient in line to be called
   const nextWaitingPatient = queue.find(q => q.status === 'waiting')
 
-  // Last called patient in queue
-  const lastCalledPatient = queue.filter(q => q.status === 'called').slice(-1)[0]
-
-  // Handle checking in an appointment from the table
-  const handleCheckIn = (aptId: string) => {
+  // Handle checking in an appointment from the table (persisted to SQLite)
+  const handleCheckIn = async (aptId: string) => {
     const apt = appointments.find(a => a.id === aptId)
-    if (apt) {
-      const queueItem = checkInPatient(
-        apt.patientId, 
-        apt.doctorName || (apt as any).doctor || 'Dr. Elena Cooper', 
-        apt.type || 'General OPD', 
-        apt.notes || 'Scheduled Consultation'
-      )
-      const token = queueItem.token
-      notify(`Patient checked in! Sequential Token ${token} assigned.`)
-      setShowPrintModal({
-        ...apt,
-        token
-      })
+    if (!apt) return
+
+    const derivedPriority =
+      apt.triageLevel === 'urgent' || apt.triageLevel === 'emergency' ? 'urgent' : 'normal'
+    const res = await checkInPatient(
+      apt.patientId,
+      apt.doctorId,
+      apt.type || 'General Practice',
+      apt.notes || 'Scheduled Consultation',
+      apt.id,
+      derivedPriority
+    )
+
+    if (!res.success || !res.data) {
+      notify(res.error || 'Unable to check in patient.', true)
+      return
     }
+
+    const token = res.token || res.data.token
+    notify(`Patient checked in! Sequential Token ${token} saved to database.`)
+    setShowPrintModal({
+      ...apt,
+      doctor: apt.doctorName,
+      token,
+      room: res.data.room || apt.room || 'Room 02',
+    })
   }
 
-  // Handle calling next patient with Project Vaani Natural Female Voice
+  // Handle calling next patient with Project Vaani Natural Female Voice (backed by API)
   const handleCallNextPatient = async () => {
     if (!nextWaitingPatient) {
-      notify('No waiting patients in queue to call.')
+      notify('No waiting patients in queue to call.', true)
       return
     }
 
     setIsAnnouncing(true)
-    const token = nextWaitingPatient.token
-    const name = nextWaitingPatient.patientName
-    const room = nextWaitingPatient.room || 'Room 02'
-    const doc = nextWaitingPatient.doctorName || 'Dr. Elena Cooper'
+    const res = await callNextPatient(undefined, callingLang)
+    if (!res.success || !res.data) {
+      setIsAnnouncing(false)
+      notify(res.error || 'No patients waiting in queue.', true)
+      return
+    }
 
-    // Update queue status and speak voice
-    callNextPatient(undefined, callingLang)
-    setLastAnnounced(`Token ${token} (${name})`)
-    setActiveCalledItem({ token, name, room })
+    const called = res.data
+    setLastAnnounced(`Token ${called.token} (${called.patientName})`)
+    setActiveCalledItem({ token: called.token, name: called.patientName, room: called.room || 'Room 02' })
 
     const langLabel = callingLang === 'hi' ? 'Hindi' : callingLang === 'mr' ? 'Marathi' : callingLang === 'bn' ? 'Bengali' : 'English'
-    notify(`Calling Token ${token} to ${room} with Project Vaani Female Voice (${langLabel}).`)
+    notify(`Calling Token ${called.token} to ${called.room || 'Room 02'} (${langLabel}).`)
 
     setTimeout(() => {
       setIsAnnouncing(false)
@@ -224,31 +378,28 @@ export default function FrontDesk() {
   }
 
   // Handle calling a specific patient from the table
-  const handleCallPatientDirect = async (patientName: string, doctorName: string, room: string = 'Room 02') => {
-    setIsAnnouncing(true)
-    const queueItem = queue.find(q => q.patientName.toLowerCase() === patientName.toLowerCase() && (q.status === 'waiting' || q.status === 'called'))
-    const tokenToAnnounce = queueItem?.token || 'A-012'
-
-    if (queueItem) {
-      callPatientById(queueItem.id, callingLang)
-    } else {
-      await announcePatientCalling({
-        token: tokenToAnnounce,
-        patientName,
-        room,
-        doctorName,
-        language: callingLang,
-        speed: speechSpeed,
-        volume: isMuted ? 0 : speechVolume,
-        isMuted,
-        onEnd: () => setIsAnnouncing(false)
-      })
+  const handleCallPatientDirect = async (patientId: string, patientName: string, _doctorName: string, room: string = 'Room 02', appointmentId?: string) => {
+    const queueItem = queue.find(q =>
+      (appointmentId && q.appointmentId === appointmentId) ||
+      (q.patientId === patientId && (q.status === 'waiting' || q.status === 'called'))
+    )
+    if (!queueItem) {
+      notify(`Patient ${patientName} must be checked in to the queue before calling.`, true)
+      return
     }
 
-    setLastAnnounced(`Token ${tokenToAnnounce} (${patientName})`)
-    setActiveCalledItem({ token: tokenToAnnounce, name: patientName, room })
+    setIsAnnouncing(true)
+    const res = await callPatientById(queueItem.id, callingLang)
+    if (!res.success) {
+      setIsAnnouncing(false)
+      notify(res.error || 'Failed to call patient.', true)
+      return
+    }
+
+    setLastAnnounced(`Token ${queueItem.token} (${patientName})`)
+    setActiveCalledItem({ token: queueItem.token, name: patientName, room: queueItem.room || room })
     const langLabel = callingLang === 'hi' ? 'Hindi' : callingLang === 'mr' ? 'Marathi' : callingLang === 'bn' ? 'Bengali' : 'English'
-    notify(`Calling Token ${tokenToAnnounce} (${patientName}) with Project Vaani Female Voice (${langLabel}).`)
+    notify(`Calling Token ${queueItem.token} (${patientName}) (${langLabel}).`)
     setTimeout(() => setIsAnnouncing(false), 3500)
   }
 
@@ -270,7 +421,12 @@ export default function FrontDesk() {
   // Handle calling a called patient again (Call Again)
   const handleCallAgain = async (item: any) => {
     setIsAnnouncing(true)
-    callAgainPatient(item.id, callingLang)
+    const res = await callAgainPatient(item.id, callingLang)
+    if (!res.success) {
+      setIsAnnouncing(false)
+      notify(res.error || 'Failed to repeat voice call.', true)
+      return
+    }
     setLastAnnounced(`Token ${item.token} (${item.patientName})`)
     setActiveCalledItem({ token: item.token, name: item.patientName, room: item.room || 'Room 02' })
     const langLabel = callingLang === 'hi' ? 'Hindi' : callingLang === 'mr' ? 'Marathi' : callingLang === 'bn' ? 'Bengali' : 'English'
@@ -279,96 +435,134 @@ export default function FrontDesk() {
   }
 
   // Handle returning a called patient to waiting
-  const handleReturnToWaiting = (item: any) => {
-    returnToWaiting(item.id, 'Patient called but did not arrive - returned to waiting')
+  const handleReturnToWaiting = async (item: any) => {
+    const res = await returnToWaiting(item.id, 'Patient called but did not arrive - returned to waiting')
+    if (!res.success) {
+      notify(res.error || 'Failed to return patient to waiting.', true)
+      return
+    }
     notify(`Token ${item.token} (${item.patientName}) returned to active waiting queue.`)
   }
 
-  // Handle new patient registration & booking
-  const handleRegisterAndBook = (e: React.FormEvent) => {
+  // Handle Confirm Booking from + New Appointment Modal (persisted in SQLite)
+  const handleCreateNewAppointment = async (e: React.FormEvent) => {
     e.preventDefault()
-    if (!regForm.name || !regForm.phone) {
-      alert('Please provide patient name and contact number.')
+    setNewApptError('')
+
+    const patientId = newApptPatientId || patients[0]?.id
+    const doctorId = newApptDoctorId || doctors[0]?.id
+    if (!patientId || !doctorId) {
+      setNewApptError('Please select both a registered patient and a doctor.')
+      return
+    }
+
+    setNewApptBusy(true)
+    try {
+      const res = await addAppointment({
+        patientId,
+        doctorId,
+        date: newApptDate,
+        time: to24hTime(newApptTime),
+        type: newApptType.trim() || 'Follow-up Consultation',
+        reason: newApptReason.trim() || 'Scheduled at front desk',
+        status: 'scheduled',
+        triageLevel: newApptTriage,
+        triageSymptoms: newApptSymptoms.trim() || undefined,
+        symptomDuration: newApptDuration,
+      })
+
+      if (!res.success) {
+        setNewApptError(res.error || 'Failed to create appointment.')
+        return
+      }
+
+      notify(`Appointment created (${formatAppointmentTime12h(newApptTime)})${res.token ? ` • Token ${res.token}` : ''}.`)
+      setNewApptReason('')
+      setNewApptSymptoms('')
+      setNewApptTriage('routine')
+      setPatientPickerSearch('')
+      setShowNewApptModal(false)
+    } finally {
+      setNewApptBusy(false)
+    }
+  }
+
+  // Handle new patient walk-in registration & booking (persisted in SQLite)
+  const handleRegisterAndBook = async (e: React.FormEvent) => {
+    e.preventDefault()
+    setRegError('')
+    if (!regForm.name.trim() || !regForm.phone.trim()) {
+      setRegError('Please provide patient full name and mobile number.')
+      return
+    }
+    if (!regForm.consent) {
+      setRegError('Please confirm contact and privacy consent before registering.')
       return
     }
 
     const cleanAbha = (regForm.abhaId || '').replace(/[^0-9]/g, '')
     if (cleanAbha && cleanAbha.length !== 14) {
-      alert('ABHA Number must contain exactly 14 digits (format: XX-XXXX-XXXX-XXXX).')
+      setRegError('ABHA Number must contain exactly 14 digits (format: XX-XXXX-XXXX-XXXX).')
       return
     }
 
-    const newId = `p-${Date.now()}`
-    const newPatientObj = {
-      id: newId,
-      name: regForm.name.trim(),
-      age: regForm.dob ? Math.max(1, new Date().getFullYear() - new Date(regForm.dob).getFullYear()) : 32,
-      gender: regForm.gender || 'Female',
-      phone: regForm.phone.trim(),
-      email: regForm.email || `${regForm.name.toLowerCase().replace(/\s+/g, '.')}@example.in`,
-      address: regForm.address || 'Mumbai, Maharashtra',
-      dateOfBirth: regForm.dob || '1992-06-18',
-      registrationDate: new Date().toISOString().split('T')[0],
-      status: 'active' as const,
-      abhaId: regForm.abhaId,
-      abhaVerified: false,
-      aadhaar: regForm.aadhaar,
-      pan: regForm.pan,
-      emergencyContact: regForm.emergencyContact,
-      bloodGroup: regForm.bloodGroup,
-      medicalHistory: ['Front-desk intake recorded'],
-      allergies: ['No known drug allergies reported'],
-      insurance: regForm.abhaId ? 'Ayushman Bharat / ABHA (self-declared)' : 'Not recorded',
-      primaryPhysician: regForm.doctor
+    const selectedDoctorId = regForm.doctorId || doctors[0]?.id
+    if (!selectedDoctorId) {
+      setRegError('No active doctors loaded from server. Please refresh and try again.')
+      return
     }
 
-    addPatient(newPatientObj)
+    setRegBusy(true)
+    try {
+      const res = await registerWalkInPatient({
+        name: regForm.name.trim(),
+        phone: regForm.phone.trim(),
+        email: regForm.email.trim() || undefined,
+        dob: regForm.dob || undefined,
+        gender: regForm.gender,
+        address: regForm.address.trim() || undefined,
+        emergencyContact: regForm.emergencyContact.trim() || undefined,
+        bloodGroup: regForm.bloodGroup,
+        abhaId: regForm.abhaId.trim() || undefined,
+        aadhaar: regForm.aadhaar.trim() || undefined,
+        pan: regForm.pan.trim() || undefined,
+        doctorId: selectedDoctorId,
+        visitType: regForm.visitType,
+        appointmentDate: todayStr,
+        appointmentTime: to24hTime(regForm.time || '10:15'),
+        triageLevel: regForm.triageLevel,
+      })
 
-    // Check in patient to generate sequential token
-    const queueItem = checkInPatient(newId, regForm.doctor, 'General OPD', regForm.visitType)
-    const token = queueItem.token
+      if (!res.success || !res.data) {
+        setRegError(res.error || 'Registration failed. Please check details and try again.')
+        return
+      }
 
-    // Also create appointment with the same sequential token
-    const apptId = `apt-${Date.now()}`
-    const newAppt = {
-      id: apptId,
-      patientId: newId,
-      patientName: regForm.name.trim(),
-      doctorId: regForm.doctor.includes('Kim') ? 'doc-kim' : (regForm.doctor.includes('Sharma') ? 'doc-sarah' : 'doc-cooper'),
-      doctorName: regForm.doctor,
-      department: 'General OPD',
-      date: new Date().toISOString().split('T')[0],
-      time: regForm.time,
-      type: regForm.visitType,
-      status: 'confirmed' as const,
-      notes: 'Front Desk Registered & Checked-in',
-      token
+      const { appointment, token } = res.data
+      notify(`Patient ${regForm.name.trim()} registered & checked in! Token ${token} saved.`)
+      setShowPrintModal({
+        ...appointment,
+        doctor: appointment.doctorName,
+        token,
+      })
+
+      setRegForm(prev => ({
+        ...prev,
+        name: '',
+        dob: '',
+        gender: 'Female',
+        phone: '',
+        email: '',
+        address: '',
+        emergencyContact: '',
+        abhaId: '',
+        aadhaar: '',
+        pan: '',
+        visitType: 'General Consultation',
+      }))
+    } finally {
+      setRegBusy(false)
     }
-
-    notify(`Patient ${regForm.name} registered! Sequential Token ${token} assigned.`)
-    setShowPrintModal({
-      ...newAppt,
-      token
-    })
-
-    // Reset form to next entry
-    setRegForm({
-      name: '',
-      dob: '',
-      gender: 'Female',
-      phone: '',
-      email: '',
-      address: 'Mumbai, Maharashtra',
-      emergencyContact: '',
-      bloodGroup: 'B+',
-      abhaId: '',
-      aadhaar: '',
-      pan: '',
-      visitType: 'General Consultation',
-      doctor: 'Dr. Sarah Sharma',
-      time: '11:00 AM',
-      consent: true
-    })
   }
 
   return (
@@ -380,10 +574,14 @@ export default function FrontDesk() {
             initial={{ opacity: 0, y: -20 }}
             animate={{ opacity: 1, y: 0 }}
             exit={{ opacity: 0, y: -20 }}
-            className="fixed top-5 right-5 z-50 bg-forest-green text-white px-5 py-3 rounded-xl shadow-lg border border-pale-sage flex items-center gap-3 text-sm font-medium"
+            className={`fixed top-5 right-5 z-50 text-white px-5 py-3 rounded-xl shadow-lg border flex items-center gap-3 text-sm font-medium ${
+              notification.isError
+                ? 'bg-rose-800 border-rose-500'
+                : 'bg-forest-green border-pale-sage'
+            }`}
           >
-            <CheckCircleIcon className="w-5 h-5 text-emerald-300" />
-            <span>{notification}</span>
+            <CheckCircleIcon className={`w-5 h-5 ${notification.isError ? 'text-rose-200' : 'text-emerald-300'}`} />
+            <span>{notification.text}</span>
           </motion.div>
         )}
       </AnimatePresence>
@@ -398,11 +596,11 @@ export default function FrontDesk() {
             A smooth start to every visit.
           </h1>
           <p className="text-sm text-text-secondary mt-1">
-            Welcome back, Olivia. Your morning clinic is ready for check-in.
+            Welcome back, {user?.name ? user.name.split(' ')[0] : 'Reception'}. Your morning clinic is ready for check-in.
           </p>
         </div>
 
-        <div className="flex items-center gap-2 self-start md:self-auto">
+        <div className="flex flex-wrap items-center gap-2 self-start md:self-auto">
           <button
             onClick={toggleSound}
             title={soundEnabled ? 'Voice announcement is active' : 'Voice announcement is muted'}
@@ -411,7 +609,18 @@ export default function FrontDesk() {
             {soundEnabled ? <SpeakerWaveIcon className="w-4 h-4 text-forest-green" /> : <SpeakerXMarkIcon className="w-4 h-4 text-stone-400" />}
           </button>
           <button
-            onClick={() => setShowNewApptModal(true)}
+            type="button"
+            onClick={() => setShowReportModal(true)}
+            className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-lg border border-pale-sage bg-white text-forest-green font-semibold text-xs hover:bg-pale-sage/30 transition-colors shadow-2xs"
+          >
+            <PrinterIcon className="w-4 h-4" />
+            <span>Daily Report</span>
+          </button>
+          <button
+            onClick={() => {
+              setNewApptError('')
+              setShowNewApptModal(true)
+            }}
             className="inline-flex items-center gap-2 px-5 py-2.5 rounded-lg bg-forest-green text-white font-medium text-sm hover:bg-forest-green/90 transition-all shadow-sm hover:shadow"
           >
             <span className="text-base leading-none">+</span>
@@ -420,15 +629,19 @@ export default function FrontDesk() {
         </div>
       </div>
 
-      {/* Top 4 Stat Cards */}
+      {/* Top 4 Stat Cards (Live SQLite counts) */}
       <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
         <div className="bg-white rounded-xl p-5 border border-pale-sage shadow-sm">
           <div className="flex items-center gap-2 text-text-secondary text-xs font-medium mb-2">
             <CalendarIcon className="w-4 h-4 text-forest-green" />
             <span>Appointments today</span>
           </div>
-          <div className="text-3xl font-serif font-bold text-forest-green">24</div>
-          <p className="text-xs text-text-secondary mt-1">18 remaining this morning</p>
+          <div className="text-3xl font-serif font-bold text-forest-green">
+            {String(dashboardStats.appointments_today ?? appointments.filter(a => a.date === todayStr && a.status !== 'cancelled').length).padStart(2, '0')}
+          </div>
+          <p className="text-xs text-text-secondary mt-1">
+            {dashboardStats.remaining_today ?? appointments.filter(a => a.date === todayStr && ['scheduled', 'confirmed'].includes(a.status)).length} awaiting check-in
+          </p>
         </div>
 
         <div className="bg-white rounded-xl p-5 border border-pale-sage shadow-sm">
@@ -436,8 +649,12 @@ export default function FrontDesk() {
             <CheckIcon className="w-4 h-4 text-forest-green" />
             <span>Checked in</span>
           </div>
-          <div className="text-3xl font-serif font-bold text-forest-green">06</div>
-          <p className="text-xs text-text-secondary mt-1">2 ready for consultation</p>
+          <div className="text-3xl font-serif font-bold text-forest-green">
+            {String(dashboardStats.active_queue ?? (countWaiting + countCalled + countInProgress)).padStart(2, '0')}
+          </div>
+          <p className="text-xs text-text-secondary mt-1">
+            {dashboardStats.ready_for_consultation ?? (countWaiting + countCalled)} ready for consultation
+          </p>
         </div>
 
         <div className="bg-white rounded-xl p-5 border border-pale-sage shadow-sm">
@@ -445,16 +662,22 @@ export default function FrontDesk() {
             <ClockIcon className="w-4 h-4 text-forest-green" />
             <span>Available slots</span>
           </div>
-          <div className="text-3xl font-serif font-bold text-forest-green">04</div>
-          <p className="text-xs text-text-secondary mt-1">Next opening at 11:30</p>
+          <div className="text-3xl font-serif font-bold text-forest-green">
+            {String(dashboardStats.available_slots ?? Math.max(0, Math.max(1, doctors.length) * 16 - appointments.filter(a => a.date === todayStr && a.status !== 'cancelled').length)).padStart(2, '0')}
+          </div>
+          <p className="text-xs text-text-secondary mt-1">
+            Across {doctors.length || 0} active clinic doctor{doctors.length === 1 ? '' : 's'}
+          </p>
         </div>
 
         <div className="bg-white rounded-xl p-5 border border-pale-sage shadow-sm">
           <div className="flex items-center gap-2 text-text-secondary text-xs font-medium mb-2">
             <UserPlusIcon className="w-4 h-4 text-forest-green" />
-            <span>New registrations</span>
+            <span>Registered patients</span>
           </div>
-          <div className="text-3xl font-serif font-bold text-forest-green">03</div>
+          <div className="text-3xl font-serif font-bold text-forest-green">
+            {String(dashboardStats.total_patients ?? patients.length).padStart(2, '0')}
+          </div>
           <p className="text-xs text-text-secondary mt-1">Today at {activeClinic || 'Willow Family Clinic'}</p>
         </div>
       </div>
@@ -465,7 +688,7 @@ export default function FrontDesk() {
         <div className="lg:col-span-2 space-y-6">
           
           {/* Today's Queue & Appointments Card */}
-          <div className="bg-white rounded-xl p-6 border border-pale-sage shadow-sm">
+          <div id="frontdesk-queue-section" className="bg-white rounded-xl p-6 border border-pale-sage shadow-sm">
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 mb-4">
               <div>
                 <div className="flex items-center gap-2">
@@ -738,7 +961,7 @@ export default function FrontDesk() {
                                   {item.room || 'Room 02'}
                                 </div>
                                 <div className="text-[11px] text-text-secondary">
-                                  {item.doctorName || 'Dr. Elena Cooper'}
+                                  {item.doctorName || 'Dr. Pratik Sharma'}
                                 </div>
                               </td>
 
@@ -811,7 +1034,7 @@ export default function FrontDesk() {
                                     <>
                                       <button
                                         type="button"
-                                        onClick={() => handleCallPatientDirect(item.patientName, item.doctorName || 'Dr. Elena Cooper', item.room || 'Room 02')}
+                                        onClick={() => handleCallPatientDirect(item.patientId, item.patientName, item.doctorName || 'Doctor', item.room || 'Room 02', item.appointmentId)}
                                         disabled={isAnnouncing}
                                         className="text-xs font-bold text-forest-green hover:text-white hover:bg-forest-green inline-flex items-center gap-1 bg-pale-sage/40 hover:bg-forest-green px-2.5 py-1 rounded-md transition-all shadow-2xs"
                                         title="Call patient with Project Vaani Natural Female Voice"
@@ -822,7 +1045,10 @@ export default function FrontDesk() {
                                       <div className="inline-flex items-center border border-pale-sage rounded-md overflow-hidden bg-white shadow-2xs">
                                         <button
                                           type="button"
-                                          onClick={() => moveQueuePosition(item.id, 'up')}
+                                          onClick={async () => {
+                                            const r = await moveQueuePosition(item.id, 'up')
+                                            if (!r.success) notify(r.error || 'Could not reorder queue.', true)
+                                          }}
                                           className="p-1 hover:bg-pale-sage/40 text-stone-500 hover:text-forest-green transition-colors"
                                           title="Move up in queue order"
                                         >
@@ -830,7 +1056,10 @@ export default function FrontDesk() {
                                         </button>
                                         <button
                                           type="button"
-                                          onClick={() => moveQueuePosition(item.id, 'down')}
+                                          onClick={async () => {
+                                            const r = await moveQueuePosition(item.id, 'down')
+                                            if (!r.success) notify(r.error || 'Could not reorder queue.', true)
+                                          }}
                                           className="p-1 hover:bg-pale-sage/40 text-stone-500 hover:text-forest-green transition-colors border-l border-pale-sage"
                                           title="Move down in queue order"
                                         >
@@ -894,7 +1123,7 @@ export default function FrontDesk() {
                                           <button
                                             type="button"
                                             onClick={() => {
-                                              handleCallPatientDirect(item.patientName, item.doctorName || 'Dr. Elena Cooper', item.room || 'Room 02')
+                                              handleCallPatientDirect(item.patientId, item.patientName, item.doctorName || 'Doctor', item.room || 'Room 02', item.appointmentId)
                                               setActiveMenuId(null)
                                             }}
                                             className="w-full text-left px-3 py-1.5 hover:bg-pale-sage/20 text-forest-green flex items-center gap-2"
@@ -922,8 +1151,9 @@ export default function FrontDesk() {
                                           <>
                                             <button
                                               type="button"
-                                              onClick={() => {
-                                                moveQueuePosition(item.id, 'up')
+                                              onClick={async () => {
+                                                const r = await moveQueuePosition(item.id, 'up')
+                                                if (!r.success) notify(r.error || 'Failed to reorder queue.', true)
                                                 setActiveMenuId(null)
                                               }}
                                               className="w-full text-left px-3 py-1.5 hover:bg-pale-sage/20 text-stone-700 flex items-center gap-2"
@@ -933,8 +1163,9 @@ export default function FrontDesk() {
                                             </button>
                                             <button
                                               type="button"
-                                              onClick={() => {
-                                                moveQueuePosition(item.id, 'down')
+                                              onClick={async () => {
+                                                const r = await moveQueuePosition(item.id, 'down')
+                                                if (!r.success) notify(r.error || 'Failed to reorder queue.', true)
                                                 setActiveMenuId(null)
                                               }}
                                               className="w-full text-left px-3 py-1.5 hover:bg-pale-sage/20 text-stone-700 flex items-center gap-2"
@@ -949,9 +1180,10 @@ export default function FrontDesk() {
 
                                         <button
                                           type="button"
-                                          onClick={() => {
-                                            updateQueueItem(item.id, 'in-progress')
-                                            notify(`Token ${item.token} marked In-Progress.`)
+                                          onClick={async () => {
+                                            const r = await updateQueueItem(item.id, 'in-progress')
+                                            if (r.success) notify(`Token ${item.token} marked In Progress.`)
+                                            else notify(r.error || 'Failed to update status.', true)
                                             setActiveMenuId(null)
                                           }}
                                           className="w-full text-left px-3 py-1.5 hover:bg-pale-sage/20 text-teal-800 flex items-center gap-2"
@@ -962,9 +1194,10 @@ export default function FrontDesk() {
 
                                         <button
                                           type="button"
-                                          onClick={() => {
-                                            updateQueueItem(item.id, 'completed')
-                                            notify(`Token ${item.token} marked Completed.`)
+                                          onClick={async () => {
+                                            const r = await updateQueueItem(item.id, 'completed')
+                                            if (r.success) notify(`Token ${item.token} marked Completed.`)
+                                            else notify(r.error || 'Failed to update status.', true)
                                             setActiveMenuId(null)
                                           }}
                                           className="w-full text-left px-3 py-1.5 hover:bg-pale-sage/20 text-stone-700 flex items-center gap-2"
@@ -975,9 +1208,10 @@ export default function FrontDesk() {
 
                                         <button
                                           type="button"
-                                          onClick={() => {
-                                            updateQueueItem(item.id, 'paused')
-                                            notify(`Token ${item.token} paused.`)
+                                          onClick={async () => {
+                                            const r = await updateQueueItem(item.id, 'paused')
+                                            if (r.success) notify(`Token ${item.token} paused.`)
+                                            else notify(r.error || 'Failed to pause token.', true)
                                             setActiveMenuId(null)
                                           }}
                                           className="w-full text-left px-3 py-1.5 hover:bg-pale-sage/20 text-yellow-700 flex items-center gap-2"
@@ -987,9 +1221,10 @@ export default function FrontDesk() {
 
                                         <button
                                           type="button"
-                                          onClick={() => {
-                                            updateQueueItem(item.id, 'cancelled')
-                                            notify(`Token ${item.token} cancelled.`)
+                                          onClick={async () => {
+                                            const r = await updateQueueItem(item.id, 'cancelled')
+                                            if (r.success) notify(`Token ${item.token} cancelled.`)
+                                            else notify(r.error || 'Failed to cancel token.', true)
                                             setActiveMenuId(null)
                                           }}
                                           className="w-full text-left px-3 py-1.5 hover:bg-rose-50 text-rose-700 flex items-center gap-2"
@@ -1013,52 +1248,116 @@ export default function FrontDesk() {
             ) : (
               /* If in APPOINTMENTS mode: Scheduled Appointments view with Check In */
               <>
-                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 mb-4">
-                  <div className="inline-flex p-1 rounded-lg bg-[#F5F8F6] border border-pale-sage text-xs">
-                    <button
-                      type="button"
-                      onClick={() => setActiveTab('all')}
-                      className={`px-3 py-1.5 rounded-md font-medium transition-colors ${
-                        activeTab === 'all' 
-                          ? 'bg-forest-green text-white shadow-xs' 
-                          : 'text-text-secondary hover:text-forest-green'
-                      }`}
-                    >
-                      All visits ({appointments.length})
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setActiveTab('arrived')}
-                      className={`px-3 py-1.5 rounded-md font-medium transition-colors ${
-                        activeTab === 'arrived' 
-                          ? 'bg-forest-green text-white shadow-xs' 
-                          : 'text-text-secondary hover:text-forest-green'
-                      }`}
-                    >
-                      Arrived ({appointments.filter(a => ['Checked In', 'Arrived', 'In Progress', 'confirmed'].includes(a.status)).length})
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setActiveTab('upcoming')}
-                      className={`px-3 py-1.5 rounded-md font-medium transition-colors ${
-                        activeTab === 'upcoming' 
-                          ? 'bg-forest-green text-white shadow-xs' 
-                          : 'text-text-secondary hover:text-forest-green'
-                      }`}
-                    >
-                      Upcoming ({appointments.filter(a => ['scheduled', 'Expected', 'Scheduled'].includes(a.status)).length})
-                    </button>
+                <div className="flex flex-col gap-3 mb-4">
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                    <div className="inline-flex p-1 rounded-lg bg-[#F5F8F6] border border-pale-sage text-xs">
+                      <button
+                        type="button"
+                        onClick={() => setActiveTab('all')}
+                        className={`px-3 py-1.5 rounded-md font-medium transition-colors ${
+                          activeTab === 'all' 
+                            ? 'bg-forest-green text-white shadow-xs' 
+                            : 'text-text-secondary hover:text-forest-green'
+                        }`}
+                      >
+                        All visits ({appointments.length})
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setActiveTab('arrived')}
+                        className={`px-3 py-1.5 rounded-md font-medium transition-colors ${
+                          activeTab === 'arrived' 
+                            ? 'bg-forest-green text-white shadow-xs' 
+                            : 'text-text-secondary hover:text-forest-green'
+                        }`}
+                      >
+                        Checked In ({appointments.filter(a => ['checked-in', 'in-progress'].includes(a.status)).length})
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setActiveTab('upcoming')}
+                        className={`px-3 py-1.5 rounded-md font-medium transition-colors ${
+                          activeTab === 'upcoming' 
+                            ? 'bg-forest-green text-white shadow-xs' 
+                            : 'text-text-secondary hover:text-forest-green'
+                        }`}
+                      >
+                        Upcoming ({appointments.filter(a => ['scheduled', 'confirmed'].includes(a.status)).length})
+                      </button>
+                    </div>
+
+                    <div className="relative shrink-0">
+                      <MagnifyingGlassIcon className="w-4 h-4 text-stone-400 absolute left-3 top-2.5" />
+                      <input
+                        type="text"
+                        placeholder="Search visits..."
+                        value={searchQuery}
+                        onChange={(e) => setSearchQuery(e.target.value)}
+                        className="pl-9 pr-3 py-1.5 rounded-lg border border-pale-sage text-xs bg-white text-stone-800 placeholder-stone-400 focus:outline-hidden focus:border-forest-green"
+                      />
+                    </div>
                   </div>
 
-                  <div className="relative shrink-0">
-                    <MagnifyingGlassIcon className="w-4 h-4 text-stone-400 absolute left-3 top-2.5" />
-                    <input
-                      type="text"
-                      placeholder="Search visits..."
-                      value={searchQuery}
-                      onChange={(e) => setSearchQuery(e.target.value)}
-                      className="pl-9 pr-3 py-1.5 rounded-lg border border-pale-sage text-xs bg-white text-stone-800 placeholder-stone-400 focus:outline-hidden focus:border-forest-green"
-                    />
+                  {/* Multi-facet Filter Strip: Date, Doctor, Department, Status */}
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11px] bg-[#FAFBF9] p-2.5 rounded-lg border border-pale-sage/80">
+                    <div className="flex items-center gap-1">
+                      <input
+                        type="date"
+                        aria-label="Filter appointments by date"
+                        value={apptDateFilter}
+                        onChange={(e) => setApptDateFilter(e.target.value)}
+                        className="w-full px-2 py-1.5 rounded border border-pale-sage bg-white text-stone-700"
+                      />
+                      {apptDateFilter && (
+                        <button
+                          type="button"
+                          onClick={() => setApptDateFilter('')}
+                          className="px-1.5 py-1 text-[10px] font-bold text-forest-green hover:underline shrink-0"
+                          title="Clear date filter"
+                        >
+                          All
+                        </button>
+                      )}
+                    </div>
+
+                    <select
+                      aria-label="Filter appointments by doctor"
+                      value={apptDoctorFilter}
+                      onChange={(e) => setApptDoctorFilter(e.target.value)}
+                      className="px-2 py-1.5 rounded border border-pale-sage bg-white text-stone-700"
+                    >
+                      <option value="all">All Doctors</option>
+                      {doctors.map((d) => (
+                        <option key={d.id} value={d.id}>{d.name}</option>
+                      ))}
+                    </select>
+
+                    <select
+                      aria-label="Filter appointments by department"
+                      value={apptDepartmentFilter}
+                      onChange={(e) => setApptDepartmentFilter(e.target.value)}
+                      className="px-2 py-1.5 rounded border border-pale-sage bg-white text-stone-700"
+                    >
+                      <option value="all">All Departments</option>
+                      {Array.from(new Set(doctors.map((d) => d.specialty).filter(Boolean))).map((spec) => (
+                        <option key={String(spec)} value={String(spec)}>{spec}</option>
+                      ))}
+                    </select>
+
+                    <select
+                      aria-label="Filter appointments by status"
+                      value={apptStatusFilter}
+                      onChange={(e) => setApptStatusFilter(e.target.value)}
+                      className="px-2 py-1.5 rounded border border-pale-sage bg-white text-stone-700"
+                    >
+                      <option value="all">All Statuses</option>
+                      <option value="scheduled">Scheduled</option>
+                      <option value="confirmed">Confirmed</option>
+                      <option value="checked-in">Checked In</option>
+                      <option value="in-progress">In Progress</option>
+                      <option value="completed">Completed</option>
+                      <option value="cancelled">Cancelled</option>
+                    </select>
                   </div>
                 </div>
 
@@ -1082,7 +1381,8 @@ export default function FrontDesk() {
                         </tr>
                       ) : (
                         filteredVisits.map((apt) => {
-                          const isCheckedIn = apt.status === 'confirmed' || apt.status === 'in-progress' || apt.status === 'completed'
+                          const isCheckedIn = apt.status === 'checked-in' || apt.status === 'in-progress' || apt.status === 'completed'
+                          const isCancelled = apt.status === 'cancelled'
                           return (
                             <tr key={apt.id} className="hover:bg-pale-sage/10 transition-colors">
                               <td className="py-3 px-3">
@@ -1095,14 +1395,15 @@ export default function FrontDesk() {
                                       {apt.patientName}
                                     </div>
                                     <div className="text-[11px] text-text-secondary">
-                                      {apt.patientId || 'WC-1042'}
+                                      {apt.token ? `Token ${apt.token}` : apt.id.slice(0, 8)}
                                     </div>
                                   </div>
                                 </div>
                               </td>
 
                               <td className="py-3 px-3 text-xs text-stone-700 font-medium">
-                                {apt.time}
+                                <div>{apt.time}</div>
+                                {apt.date && <div className="text-[10px] text-text-secondary">{apt.date}</div>}
                               </td>
 
                               <td className="py-3 px-3">
@@ -1115,30 +1416,46 @@ export default function FrontDesk() {
                               </td>
 
                               <td className="py-3 px-3">
-                                <span className={`text-[11px] font-medium px-2 py-0.5 rounded-full border ${
-                                  isCheckedIn
-                                    ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
-                                    : apt.status === 'scheduled'
-                                    ? 'bg-blue-50 text-blue-700 border-blue-200'
-                                    : 'bg-stone-50 text-stone-600 border-stone-200'
-                                }`}>
-                                  {apt.status}
-                                </span>
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  <span className={`text-[11px] font-medium px-2 py-0.5 rounded-full border ${
+                                    isCheckedIn
+                                      ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                                      : apt.status === 'cancelled'
+                                      ? 'bg-rose-50 text-rose-700 border-rose-200'
+                                      : apt.status === 'confirmed'
+                                      ? 'bg-teal-50 text-teal-800 border-teal-200'
+                                      : 'bg-blue-50 text-blue-700 border-blue-200'
+                                  }`}>
+                                    {formatAppointmentStatusLabel(apt.status)}
+                                  </span>
+                                  {apt.triageLevel && apt.triageLevel !== 'routine' && (
+                                    <span className={`text-[10px] font-bold px-1.5 py-0.5 rounded-full border ${getTriageBadgeMeta(apt.triageLevel).className}`}>
+                                      {getTriageBadgeMeta(apt.triageLevel).label}
+                                    </span>
+                                  )}
+                                  {(apt.rescheduleCount || 0) > 0 && (
+                                    <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded-full bg-amber-50 text-amber-800 border border-amber-200">
+                                      Rescheduled
+                                    </span>
+                                  )}
+                                </div>
                               </td>
 
                               <td className="py-3 px-3 text-right">
-                                {isCheckedIn ? (
+                                {isCheckedIn || isCancelled ? (
                                   <div className="flex items-center justify-end gap-2">
-                                    <button
-                                      type="button"
-                                      onClick={() => handleCallPatientDirect(apt.patientName, apt.doctorName || 'Dr. Elena Cooper', (apt as any).room || 'Room 02')}
-                                      disabled={isAnnouncing}
-                                      className="text-xs font-bold text-emerald-800 hover:text-emerald-900 inline-flex items-center gap-1 bg-emerald-100/70 hover:bg-emerald-200/80 px-2 py-1 rounded-md transition-all shadow-2xs"
-                                      title="Announce patient calling with Project Vaani Natural Female Voice"
-                                    >
-                                      <SpeakerWaveIcon className="w-3.5 h-3.5 text-emerald-700" />
-                                      <span>Call</span>
-                                    </button>
+                                    {(apt.status === 'checked-in' || apt.status === 'in-progress') && (
+                                      <button
+                                        type="button"
+                                        onClick={() => handleCallPatientDirect(apt.patientId, apt.patientName, apt.doctorName, apt.room || 'Room 02', apt.id)}
+                                        disabled={isAnnouncing}
+                                        className="text-xs font-bold text-emerald-800 hover:text-emerald-900 inline-flex items-center gap-1 bg-emerald-100/70 hover:bg-emerald-200/80 px-2 py-1 rounded-md transition-all shadow-2xs"
+                                        title="Announce patient calling with Project Vaani Natural Female Voice"
+                                      >
+                                        <SpeakerWaveIcon className="w-3.5 h-3.5 text-emerald-700" />
+                                        <span>Call</span>
+                                      </button>
+                                    )}
                                     <button
                                       type="button"
                                       onClick={() => setSelectedVisit(apt)}
@@ -1149,14 +1466,23 @@ export default function FrontDesk() {
                                     </button>
                                   </div>
                                 ) : (
-                                  <button
-                                    type="button"
-                                    onClick={() => handleCheckIn(apt.id)}
-                                    className="text-xs font-bold text-forest-green hover:text-forest-green/80 inline-flex items-center gap-1 bg-pale-sage/40 hover:bg-pale-sage/80 px-2.5 py-1 rounded-md transition-colors"
-                                  >
-                                    <span>Check in</span>
-                                    <span>→</span>
-                                  </button>
+                                  <div className="flex items-center justify-end gap-1.5">
+                                    <button
+                                      type="button"
+                                      onClick={() => handleCheckIn(apt.id)}
+                                      className="text-xs font-bold text-forest-green hover:text-forest-green/80 inline-flex items-center gap-1 bg-pale-sage/40 hover:bg-pale-sage/80 px-2.5 py-1 rounded-md transition-colors"
+                                    >
+                                      <span>Check in</span>
+                                      <span>→</span>
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => setSelectedVisit(apt)}
+                                      className="text-xs font-semibold text-stone-600 hover:text-forest-green px-1.5 py-1"
+                                    >
+                                      Details
+                                    </button>
+                                  </div>
                                 )}
                               </td>
                             </tr>
@@ -1334,7 +1660,7 @@ export default function FrontDesk() {
                     </div>
                     <div className="text-[11px] text-[#5A6D62] flex justify-between">
                       <span>{nextWaitingPatient.room || 'Room 02'}</span>
-                      <span>{nextWaitingPatient.doctorName || 'Dr. Elena Cooper'}</span>
+                      <span>{nextWaitingPatient.doctorName || 'Dr. Pratik Sharma'}</span>
                     </div>
                   </div>
                 ) : (
@@ -1409,12 +1735,12 @@ export default function FrontDesk() {
                 </h4>
                 <div className="mt-3 space-y-2.5">
                   <div className="flex items-center justify-between text-xs">
-                    <span className="text-stone-700">2 doctors on duty</span>
-                    <span className="font-semibold text-forest-green">Family medicine • Morning clinic</span>
+                    <span className="text-stone-700">{doctors.length} doctor{doctors.length === 1 ? '' : 's'} on duty</span>
+                    <span className="font-semibold text-forest-green">OPD • Active</span>
                   </div>
                   <div className="flex items-center justify-between text-xs">
                     <span className="text-stone-700">Active Queue Tokens</span>
-                    <span className="font-semibold text-forest-green">{queue.length} in queue</span>
+                    <span className="font-semibold text-forest-green">{countWaiting + countCalled + countInProgress} active</span>
                   </div>
                   <div className="flex items-center justify-between text-xs">
                     <span className="text-stone-700">Audience Screen Sync</span>
@@ -1426,7 +1752,9 @@ export default function FrontDesk() {
                 </div>
               </div>
               <div className="pt-3 border-t border-pale-sage/40 text-[11px] text-text-secondary">
-                Dr. Daniel Kim's consultation room opens at 10:00 AM.
+                {doctors.length > 0
+                  ? `${doctors[0].name} (${doctors[0].department || 'OPD'}) accepting check-ins.`
+                  : 'Waiting for clinic roster from server.'}
               </div>
             </div>
 
@@ -1643,28 +1971,52 @@ export default function FrontDesk() {
                   Doctor
                 </label>
                 <select
-                  value={regForm.doctor}
-                  onChange={(e) => setRegForm({ ...regForm, doctor: e.target.value })}
+                  value={regForm.doctorId}
+                  onChange={(e) => setRegForm({ ...regForm, doctorId: e.target.value })}
                   className="w-full px-3 py-2 rounded-lg border border-pale-sage text-xs bg-white text-stone-800 focus:outline-hidden focus:border-forest-green"
+                  required
                 >
-                  <option>Dr. Elena Cooper (Family Medicine - Room 02)</option>
-                  <option>Dr. Daniel Kim (Internal Medicine - Room 03)</option>
-                  <option>Dr. Rajesh Patil (Cardiology)</option>
+                  {doctors.length === 0 ? (
+                    <option value="">Loading doctors...</option>
+                  ) : (
+                    doctors.map(d => (
+                      <option key={d.id} value={d.id}>
+                        {d.name} ({d.specialty || 'OPD'}{d.department ? ` - ${d.department}` : ''})
+                      </option>
+                    ))
+                  )}
                 </select>
               </div>
 
-              {/* Appointment Slot */}
-              <div>
-                <label className="block text-[11px] font-semibold text-text-secondary uppercase tracking-wider mb-1">
-                  Appointment slot
-                </label>
-                <input
-                  type="text"
-                  value={regForm.time}
-                  onChange={(e) => setRegForm({ ...regForm, time: e.target.value })}
-                  placeholder="Today, 10:15 AM"
-                  className="w-full px-3 py-2 rounded-lg border border-pale-sage text-xs bg-white text-stone-800 focus:outline-hidden focus:border-forest-green"
-                />
+              {/* Appointment Slot & Walk-In Triage */}
+              <div className="grid grid-cols-2 gap-2">
+                <div>
+                  <label className="block text-[11px] font-semibold text-text-secondary uppercase tracking-wider mb-1">
+                    Appointment slot
+                  </label>
+                  <input
+                    type="time"
+                    value={regForm.time}
+                    onChange={(e) => setRegForm({ ...regForm, time: e.target.value })}
+                    className="w-full px-3 py-2 rounded-lg border border-pale-sage text-xs bg-white text-stone-800 focus:outline-hidden focus:border-forest-green"
+                    required
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] font-semibold text-text-secondary uppercase tracking-wider mb-1">
+                    Triage Urgency
+                  </label>
+                  <select
+                    value={regForm.triageLevel}
+                    onChange={(e) => setRegForm({ ...regForm, triageLevel: e.target.value as TriageLevel })}
+                    className="w-full px-3 py-2 rounded-lg border border-pale-sage text-xs bg-white text-stone-800 focus:outline-hidden focus:border-forest-green"
+                  >
+                    <option value="routine">Routine</option>
+                    <option value="priority">Priority</option>
+                    <option value="urgent">Urgent</option>
+                    <option value="emergency">Emergency</option>
+                  </select>
+                </div>
               </div>
 
               {/* Consent checkbox */}
@@ -1680,12 +2032,19 @@ export default function FrontDesk() {
                 </span>
               </label>
 
+              {regError && (
+                <div className="p-2.5 rounded-lg bg-rose-50 border border-rose-200 text-rose-800 text-[11px] font-medium">
+                  {regError}
+                </div>
+              )}
+
               {/* Submit Button */}
               <button
                 type="submit"
-                className="w-full mt-2 inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-lg bg-forest-green text-white font-medium text-sm hover:bg-forest-green/90 transition-all shadow-sm"
+                disabled={regBusy}
+                className="w-full mt-2 inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-lg bg-forest-green text-white font-medium text-sm hover:bg-forest-green/90 disabled:opacity-50 transition-all shadow-sm"
               >
-                <span>+ Register & book visit</span>
+                <span>{regBusy ? 'Registering & Checking In...' : '+ Register & book visit'}</span>
               </button>
 
               <p className="text-[10px] text-text-secondary text-center">
@@ -1703,20 +2062,24 @@ export default function FrontDesk() {
             <div className="p-3.5 rounded-lg bg-[#F5F8F6] border border-pale-sage flex items-start gap-3">
               <CheckCircleIcon className="w-5 h-5 text-emerald-700 shrink-0 mt-0.5" />
               <div>
-                <div className="text-xs font-semibold text-forest-green">Room 02 is ready</div>
-                <div className="text-[11px] text-text-secondary">Updated by reception • 09:38</div>
+                <div className="text-xs font-semibold text-forest-green">
+                  {doctors.length > 0 ? `${doctors[0].department || 'Room 02'} is active` : 'OPD check-in active'}
+                </div>
+                <div className="text-[11px] text-text-secondary">
+                  {doctors.length} physician{doctors.length === 1 ? '' : 's'} available for bookings & check-ins
+                </div>
               </div>
             </div>
 
             <p className="text-xs text-text-secondary leading-relaxed">
-              Dr. Kim's morning clinic begins at 10:00. Direct new arrivals to the welcome desk.
+              Direct new arrivals to the welcome desk. Verified appointments and walk-ins receive atomic sequential tokens.
             </p>
           </div>
 
         </div>
       </div>
 
-      {/* Modal: View Visit / Token Details */}
+      {/* Modal: View / Edit / Reschedule / Cancel Visit Details */}
       <AnimatePresence>
         {selectedVisit && (
           <div className="fixed inset-0 bg-black/40 backdrop-blur-xs flex items-center justify-center z-50 p-4">
@@ -1724,64 +2087,323 @@ export default function FrontDesk() {
               initial={{ opacity: 0, scale: 0.95 }}
               animate={{ opacity: 1, scale: 1 }}
               exit={{ opacity: 0, scale: 0.95 }}
-              className="bg-white rounded-2xl max-w-md w-full p-6 border border-pale-sage shadow-2xl"
+              className="bg-white rounded-2xl max-w-lg w-full max-h-[88vh] overflow-y-auto p-6 border border-pale-sage shadow-2xl"
             >
               <div className="flex items-center justify-between border-b border-pale-sage pb-3 mb-4">
-                <h3 className="text-xl font-serif font-bold text-forest-green">Visit Details</h3>
+                <div>
+                  <h3 className="text-xl font-serif font-bold text-forest-green">Visit Details</h3>
+                  <p className="text-[11px] text-text-secondary font-mono">ID: {selectedVisit.id}</p>
+                </div>
                 <button onClick={() => setSelectedVisit(null)} className="text-stone-400 hover:text-stone-600">
                   <XMarkIcon className="w-5 h-5" />
                 </button>
               </div>
 
-              <div className="space-y-3 text-xs">
-                <div className="flex justify-between py-1 border-b border-pale-sage/40">
-                  <span className="text-text-secondary">Patient Name</span>
-                  <span className="font-semibold text-forest-green">{selectedVisit.patientName}</span>
-                </div>
-                <div className="flex justify-between py-1 border-b border-pale-sage/40">
-                  <span className="text-text-secondary">Assigned Doctor</span>
-                  <span className="font-semibold text-forest-green">{selectedVisit.doctor}</span>
-                </div>
-                <div className="flex justify-between py-1 border-b border-pale-sage/40">
-                  <span className="text-text-secondary">Appointment Time</span>
-                  <span className="font-semibold text-stone-800">{selectedVisit.time}</span>
-                </div>
-                <div className="flex justify-between py-1 border-b border-pale-sage/40">
-                  <span className="text-text-secondary">Visit Type</span>
-                  <span className="font-semibold text-stone-800">{selectedVisit.type}</span>
-                </div>
-                <div className="flex justify-between py-1 border-b border-pale-sage/40">
-                  <span className="text-text-secondary">Current Status</span>
-                  <span className="font-semibold text-emerald-700">{selectedVisit.status}</span>
-                </div>
-                <div className="flex justify-between py-1 border-b border-pale-sage/40">
-                  <span className="text-text-secondary">Consultation Room</span>
-                  <span className="font-semibold text-forest-green">{selectedVisit.room || 'Room 02'}</span>
-                </div>
-              </div>
+              {!isEditingSelectedVisit ? (
+                <>
+                  <div className="space-y-2.5 text-xs">
+                    <div className="flex justify-between py-1 border-b border-pale-sage/40">
+                      <span className="text-text-secondary">Patient Name</span>
+                      <span className="font-semibold text-forest-green">{selectedVisit.patientName}</span>
+                    </div>
+                    <div className="flex justify-between py-1 border-b border-pale-sage/40">
+                      <span className="text-text-secondary">Assigned Doctor</span>
+                      <span className="font-semibold text-forest-green">{selectedVisit.doctorName || selectedVisit.doctor}</span>
+                    </div>
+                    <div className="flex justify-between py-1 border-b border-pale-sage/40">
+                      <span className="text-text-secondary">Appointment Time</span>
+                      <span className="font-semibold text-stone-800">{selectedVisit.date ? `${selectedVisit.date} • ` : ''}{selectedVisit.time}</span>
+                    </div>
+                    <div className="flex justify-between py-1 border-b border-pale-sage/40">
+                      <span className="text-text-secondary">Visit Type</span>
+                      <span className="font-semibold text-stone-800">{selectedVisit.type}</span>
+                    </div>
+                    <div className="flex justify-between py-1 border-b border-pale-sage/40">
+                      <span className="text-text-secondary">Current Status</span>
+                      <span className="font-semibold text-emerald-700">{formatAppointmentStatusLabel(selectedVisit.status)}</span>
+                    </div>
+                    <div className="flex justify-between items-center py-1 border-b border-pale-sage/40">
+                      <span className="text-text-secondary">Triage Priority</span>
+                      <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full border ${getTriageBadgeMeta(selectedVisit.triageLevel).className}`}>
+                        {getTriageBadgeMeta(selectedVisit.triageLevel).label}
+                      </span>
+                    </div>
+                    <div className="flex justify-between py-1 border-b border-pale-sage/40">
+                      <span className="text-text-secondary">Consultation Room</span>
+                      <span className="font-semibold text-forest-green">{selectedVisit.room || 'Room 02'}</span>
+                    </div>
+                    {(selectedVisit.notes || selectedVisit.reason) && (
+                      <div className="p-2.5 rounded-lg bg-[#FAFBF9] border border-pale-sage text-stone-700">
+                        <span className="block text-[10px] uppercase font-bold text-text-secondary mb-0.5">Notes / Reason</span>
+                        {selectedVisit.notes || selectedVisit.reason}
+                      </div>
+                    )}
+                  </div>
 
-              <div className="mt-5 flex gap-2">
-                <button
-                  onClick={() => {
-                    setShowPrintModal(selectedVisit)
-                    setSelectedVisit(null)
+                  {confirmCancelVisit && (
+                    <div className="mt-4 p-3 rounded-xl bg-rose-50 border border-rose-200 text-xs text-rose-900 space-y-2">
+                      <p className="font-semibold">Confirm cancellation of {selectedVisit.patientName}&apos;s appointment?</p>
+                      <div className="flex justify-end gap-2">
+                        <button
+                          type="button"
+                          onClick={() => setConfirmCancelVisit(false)}
+                          className="px-3 py-1 rounded border border-stone-300 bg-white text-stone-700 font-semibold"
+                        >
+                          Keep Visit
+                        </button>
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            const r = await cancelAppointment(selectedVisit.id, 'Cancelled at front desk')
+                            if (r.success) {
+                              notify('Appointment cancelled.')
+                              setSelectedVisit(null)
+                            } else {
+                              notify(r.error || 'Could not cancel appointment.', true)
+                            }
+                          }}
+                          className="px-3 py-1 rounded bg-rose-700 text-white font-semibold"
+                        >
+                          Yes, Cancel Visit
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  <div className="mt-5 flex flex-wrap gap-2">
+                    {selectedVisit.status === 'scheduled' && (
+                      <button
+                        onClick={async () => {
+                          const r = await updateAppointment({ id: selectedVisit.id, status: 'confirmed' })
+                          if (r.success) {
+                            notify('Appointment confirmed.')
+                            setSelectedVisit(null)
+                          } else {
+                            notify(r.error || 'Could not confirm appointment.', true)
+                          }
+                        }}
+                        className="px-3 py-2 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-800 text-xs font-semibold hover:bg-emerald-100 transition-colors"
+                      >
+                        Confirm Visit
+                      </button>
+                    )}
+                    {(selectedVisit.status === 'scheduled' || selectedVisit.status === 'confirmed') && (
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          await handleCheckIn(selectedVisit.id)
+                          setSelectedVisit(null)
+                        }}
+                        className="px-3 py-2 rounded-lg bg-[#EFF5EE] border border-pale-sage text-forest-green text-xs font-semibold hover:bg-pale-sage/60 transition-colors"
+                      >
+                        Check In
+                      </button>
+                    )}
+                    {selectedVisit.status !== 'completed' && selectedVisit.status !== 'cancelled' && (
+                      <button
+                        type="button"
+                        onClick={() => setIsEditingSelectedVisit(true)}
+                        className="px-3 py-2 rounded-lg border border-pale-sage text-forest-green text-xs font-semibold hover:bg-[#FAFBF9]"
+                      >
+                        Edit / Reschedule / Triage
+                      </button>
+                    )}
+                    <button
+                      onClick={() => {
+                        setShowPrintModal(selectedVisit)
+                        setSelectedVisit(null)
+                      }}
+                      className="flex-1 py-2 rounded-lg bg-forest-green text-white text-xs font-semibold hover:bg-forest-green/90 transition-colors flex items-center justify-center gap-1.5"
+                    >
+                      <PrinterIcon className="w-4 h-4" />
+                      <span>Print Slip</span>
+                    </button>
+                    {selectedVisit.status !== 'completed' && selectedVisit.status !== 'cancelled' && !confirmCancelVisit && (
+                      <button
+                        onClick={() => setConfirmCancelVisit(true)}
+                        className="px-3 py-2 rounded-lg border border-rose-300 text-rose-700 text-xs font-semibold hover:bg-rose-50 transition-colors"
+                      >
+                        Cancel Visit
+                      </button>
+                    )}
+                  </div>
+                </>
+              ) : (
+                <form
+                  onSubmit={async (e) => {
+                    e.preventDefault()
+                    setEditVisitError('')
+                    setEditVisitBusy(true)
+                    try {
+                      const slotChanged =
+                        editVisitForm.date !== (selectedVisit.date || todayStr) ||
+                        to24hTime(editVisitForm.time) !== to24hTime(selectedVisit.rawTime || '')
+                      if (slotChanged) {
+                        const resched = await rescheduleAppointment(
+                          selectedVisit.id,
+                          editVisitForm.date,
+                          to24hTime(editVisitForm.time),
+                          editVisitForm.notes
+                        )
+                        if (!resched.success) {
+                          setEditVisitError(resched.error || 'Could not reschedule appointment.')
+                          return
+                        }
+                      }
+
+                      const upd = await updateAppointment({
+                        id: selectedVisit.id,
+                        doctorId: editVisitForm.doctorId,
+                        type: editVisitForm.type,
+                        room: editVisitForm.room,
+                        notes: editVisitForm.notes,
+                      })
+                      if (!upd.success) {
+                        setEditVisitError(upd.error || 'Could not update appointment details.')
+                        return
+                      }
+
+                      const triRes = await updateAppointmentTriage(selectedVisit.id, {
+                        triageLevel: editVisitForm.triageLevel,
+                        triageNotes: editVisitForm.triageNotes || undefined,
+                      })
+                      if (!triRes.success) {
+                        setEditVisitError(triRes.error || 'Could not update triage assessment.')
+                        return
+                      }
+
+                      notify('Appointment details, schedule, and triage updated.')
+                      setSelectedVisit(null)
+                    } finally {
+                      setEditVisitBusy(false)
+                    }
                   }}
-                  className="flex-1 py-2 rounded-lg bg-forest-green text-white text-xs font-semibold hover:bg-forest-green/90 transition-colors flex items-center justify-center gap-1.5"
+                  className="space-y-3 text-xs"
                 >
-                  <PrinterIcon className="w-4 h-4" />
-                  <span>Print Slip</span>
-                </button>
-                <button
-                  onClick={() => {
-                    cancelAppointment(selectedVisit.id)
-                    notify('Appointment cancelled.')
-                    setSelectedVisit(null)
-                  }}
-                  className="px-3 py-2 rounded-lg border border-rose-300 text-rose-700 text-xs font-semibold hover:bg-rose-50 transition-colors"
-                >
-                  Cancel Visit
-                </button>
-              </div>
+                  <div>
+                    <label className="block text-text-secondary font-semibold mb-1">Assigned Doctor</label>
+                    <select
+                      value={editVisitForm.doctorId}
+                      onChange={(e) => setEditVisitForm({ ...editVisitForm, doctorId: e.target.value })}
+                      className="w-full p-2 rounded-lg border border-pale-sage bg-white"
+                    >
+                      {doctors.map((d) => (
+                        <option key={d.id} value={d.id}>
+                          {d.name} ({d.department || 'OPD'})
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div className="grid grid-cols-2 gap-2">
+                    <div>
+                      <label className="block text-text-secondary font-semibold mb-1">Date</label>
+                      <input
+                        type="date"
+                        value={editVisitForm.date}
+                        onChange={(e) => setEditVisitForm({ ...editVisitForm, date: e.target.value })}
+                        className="w-full p-2 rounded-lg border border-pale-sage bg-white"
+                        required
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-text-secondary font-semibold mb-1">Time Slot</label>
+                      <input
+                        type="time"
+                        value={editVisitForm.time}
+                        onChange={(e) => setEditVisitForm({ ...editVisitForm, time: e.target.value })}
+                        className="w-full p-2 rounded-lg border border-pale-sage bg-white"
+                        required
+                      />
+                    </div>
+                  </div>
+                  {editVisitSlots.length > 0 && (
+                    <div className="flex flex-wrap gap-1 pt-1">
+                      {editVisitSlots.slice(0, 8).map((slot) => (
+                        <button
+                          key={slot.time}
+                          type="button"
+                          disabled={!slot.available}
+                          onClick={() => setEditVisitForm({ ...editVisitForm, time: slot.time })}
+                          className={`px-2 py-0.5 rounded text-[10px] font-semibold border ${
+                            editVisitForm.time === slot.time
+                              ? 'bg-forest-green text-white border-forest-green'
+                              : slot.available
+                              ? 'bg-white border-pale-sage text-forest-green hover:bg-[#EFF5EE]'
+                              : 'bg-stone-100 border-stone-200 text-stone-400 line-through'
+                          }`}
+                        >
+                          {slot.label}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                  <div className="grid grid-cols-2 gap-2">
+                    <div>
+                      <label className="block text-text-secondary font-semibold mb-1">Visit Type</label>
+                      <input
+                        type="text"
+                        value={editVisitForm.type}
+                        onChange={(e) => setEditVisitForm({ ...editVisitForm, type: e.target.value })}
+                        className="w-full p-2 rounded-lg border border-pale-sage bg-white"
+                        required
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-text-secondary font-semibold mb-1">Triage Level</label>
+                      <select
+                        value={editVisitForm.triageLevel}
+                        onChange={(e) => setEditVisitForm({ ...editVisitForm, triageLevel: e.target.value as TriageLevel })}
+                        className="w-full p-2 rounded-lg border border-pale-sage bg-white"
+                      >
+                        <option value="routine">Routine</option>
+                        <option value="priority">Priority</option>
+                        <option value="urgent">Urgent</option>
+                        <option value="emergency">Emergency</option>
+                      </select>
+                    </div>
+                  </div>
+                  <div>
+                    <label className="block text-text-secondary font-semibold mb-1">Triage Assessment Note</label>
+                    <input
+                      type="text"
+                      value={editVisitForm.triageNotes}
+                      onChange={(e) => setEditVisitForm({ ...editVisitForm, triageNotes: e.target.value })}
+                      placeholder="Vitals check or intake priority note..."
+                      className="w-full p-2 rounded-lg border border-pale-sage bg-white"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-text-secondary font-semibold mb-1">Instructions / Scheduling Notes</label>
+                    <textarea
+                      rows={2}
+                      value={editVisitForm.notes}
+                      onChange={(e) => setEditVisitForm({ ...editVisitForm, notes: e.target.value })}
+                      className="w-full p-2 rounded-lg border border-pale-sage bg-white"
+                    />
+                  </div>
+                  {editVisitError && (
+                    <div className="p-2.5 rounded-lg bg-rose-50 border border-rose-200 text-rose-800 text-[11px]">
+                      {editVisitError}
+                    </div>
+                  )}
+                  <div className="flex gap-2 pt-2">
+                    <button
+                      type="button"
+                      onClick={() => setIsEditingSelectedVisit(false)}
+                      className="px-3 py-2 rounded-lg border border-pale-sage text-stone-600 font-semibold"
+                    >
+                      Back
+                    </button>
+                    <button
+                      type="submit"
+                      disabled={editVisitBusy}
+                      className="flex-1 py-2 rounded-lg bg-forest-green text-white font-semibold hover:bg-forest-green/90 disabled:opacity-50"
+                    >
+                      {editVisitBusy ? 'Saving Changes...' : 'Save Appointment Updates'}
+                    </button>
+                  </div>
+                </form>
+              )}
             </motion.div>
           </div>
         )}
@@ -1811,10 +2433,10 @@ export default function FrontDesk() {
               <div className="my-4 py-4 px-6 bg-[#FAFBF9] border border-pale-sage rounded-xl">
                 <div className="text-xs font-semibold text-text-secondary">QUEUE TOKEN</div>
                 <div className="text-4xl font-serif font-black text-forest-green tracking-wider mt-1">
-                  {showPrintModal.token || 'A-014'}
+                  {showPrintModal.token || '—'}
                 </div>
                 <div className="text-xs text-forest-green font-medium mt-1">
-                  {showPrintModal.room || 'Room 02'} • {showPrintModal.doctor}
+                  {showPrintModal.room || 'Room 02'} • {showPrintModal.doctorName || showPrintModal.doctor || 'Assigned Doctor'}
                 </div>
               </div>
 
@@ -1825,11 +2447,11 @@ export default function FrontDesk() {
                 </div>
                 <div className="flex justify-between">
                   <span className="text-text-secondary">Date & Time:</span>
-                  <span className="font-semibold text-stone-800">Today, {showPrintModal.time}</span>
+                  <span className="font-semibold text-stone-800">{showPrintModal.date || 'Today'}, {showPrintModal.time}</span>
                 </div>
                 <div className="flex justify-between">
                   <span className="text-text-secondary">Status:</span>
-                  <span className="text-emerald-700 font-semibold">Checked In • In Queue</span>
+                  <span className="text-emerald-700 font-semibold">{formatAppointmentStatusLabel(showPrintModal.status || 'checked-in')}</span>
                 </div>
               </div>
 
@@ -1869,59 +2491,294 @@ export default function FrontDesk() {
                 </button>
               </div>
 
-              <div className="space-y-3 text-xs">
+              <form onSubmit={handleCreateNewAppointment} className="space-y-3 text-xs">
                 <div>
-                  <label className="block text-text-secondary font-medium mb-1">Select Patient</label>
+                  <label className="block text-text-secondary font-medium mb-1">Search &amp; Select Existing Patient</label>
+                  <input
+                    type="text"
+                    value={patientPickerSearch}
+                    onChange={(e) => {
+                      const val = e.target.value
+                      setPatientPickerSearch(val)
+                      const matches = patients.filter(
+                        (p) =>
+                          !val.trim() ||
+                          p.name.toLowerCase().includes(val.toLowerCase()) ||
+                          (p.phone || '').toLowerCase().includes(val.toLowerCase()) ||
+                          (p.email || '').toLowerCase().includes(val.toLowerCase())
+                      )
+                      if (matches.length > 0 && !matches.some((m) => m.id === newApptPatientId)) {
+                        setNewApptPatientId(matches[0].id)
+                      }
+                    }}
+                    placeholder="Filter patients by name, phone, or email..."
+                    className="w-full p-2 mb-1.5 rounded-lg border border-pale-sage bg-[#FAFBF9]"
+                  />
                   <select 
                     id="new-appt-patient"
+                    value={newApptPatientId}
+                    onChange={(e) => setNewApptPatientId(e.target.value)}
                     className="w-full p-2.5 rounded-lg border border-pale-sage bg-white"
+                    required
                   >
-                    {patients.map(p => (
-                      <option key={p.id} value={p.id}>{p.name} ({p.id})</option>
-                    ))}
+                    {(() => {
+                      const filteredPatients = patients.filter(
+                        (p) =>
+                          !patientPickerSearch.trim() ||
+                          p.name.toLowerCase().includes(patientPickerSearch.toLowerCase()) ||
+                          (p.phone || '').toLowerCase().includes(patientPickerSearch.toLowerCase()) ||
+                          (p.email || '').toLowerCase().includes(patientPickerSearch.toLowerCase())
+                      )
+                      if (filteredPatients.length === 0) {
+                        return <option value="">No matching patients</option>
+                      }
+                      return filteredPatients.map((p) => (
+                        <option key={p.id} value={p.id}>{p.name} ({p.phone || p.email})</option>
+                      ))
+                    })()}
                   </select>
                 </div>
                 <div>
                   <label className="block text-text-secondary font-medium mb-1">Select Doctor</label>
                   <select 
                     id="new-appt-doctor"
+                    value={newApptDoctorId}
+                    onChange={(e) => setNewApptDoctorId(e.target.value)}
                     className="w-full p-2.5 rounded-lg border border-pale-sage bg-white"
+                    required
                   >
-                    <option>Dr. Elena Cooper (Family Medicine - Room 02)</option>
-                    <option>Dr. Daniel Kim (Internal Medicine - Room 03)</option>
-                    <option>Dr. Rajesh Patil (Cardiology)</option>
+                    {doctors.length === 0 ? (
+                      <option value="">Loading doctors...</option>
+                    ) : (
+                      doctors.map(d => (
+                        <option key={d.id} value={d.id}>
+                          {d.name} ({d.specialty || 'OPD'}{d.department ? ` - ${d.department}` : ''})
+                        </option>
+                      ))
+                    )}
                   </select>
                 </div>
-                <div>
-                  <label className="block text-text-secondary font-medium mb-1">Appointment Time</label>
-                  <input
-                    type="time"
-                    defaultValue="11:30"
-                    id="new-appt-time"
-                    className="w-full p-2.5 rounded-lg border border-pale-sage bg-white"
-                  />
+                <div className="grid grid-cols-2 gap-2">
+                  <div>
+                    <label className="block text-text-secondary font-medium mb-1">Appointment Date</label>
+                    <input
+                      type="date"
+                      value={newApptDate}
+                      onChange={(e) => setNewApptDate(e.target.value)}
+                      className="w-full p-2.5 rounded-lg border border-pale-sage bg-white"
+                      required
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-text-secondary font-medium mb-1">Appointment Time</label>
+                    <input
+                      type="time"
+                      value={newApptTime}
+                      onChange={(e) => setNewApptTime(e.target.value)}
+                      id="new-appt-time"
+                      className="w-full p-2.5 rounded-lg border border-pale-sage bg-white"
+                      required
+                    />
+                  </div>
+                </div>
+                {newApptSlots.length > 0 && (
+                  <div className="p-2 rounded-lg bg-[#FAFBF9] border border-pale-sage/70">
+                    <span className="block text-[10px] font-bold uppercase text-text-secondary mb-1">
+                      Doctor Slot Availability ({newApptDate}):
+                    </span>
+                    <div className="flex flex-wrap gap-1">
+                      {newApptSlots.map((slot) => (
+                        <button
+                          key={slot.time}
+                          type="button"
+                          disabled={!slot.available}
+                          onClick={() => setNewApptTime(slot.time)}
+                          className={`px-2 py-0.5 rounded text-[10px] font-semibold border ${
+                            to24hTime(newApptTime) === slot.time
+                              ? 'bg-forest-green text-white border-forest-green'
+                              : slot.available
+                              ? 'bg-white border-pale-sage text-forest-green hover:bg-[#EFF5EE]'
+                              : 'bg-stone-100 border-stone-200 text-stone-400 line-through'
+                          }`}
+                        >
+                          {slot.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
+                <div className="grid grid-cols-2 gap-2">
+                  <div>
+                    <label className="block text-text-secondary font-medium mb-1">Visit Type</label>
+                    <input
+                      type="text"
+                      value={newApptType}
+                      onChange={(e) => setNewApptType(e.target.value)}
+                      id="new-appt-type"
+                      className="w-full p-2.5 rounded-lg border border-pale-sage bg-white"
+                      required
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-text-secondary font-medium mb-1">Triage Urgency</label>
+                    <select
+                      value={newApptTriage}
+                      onChange={(e) => setNewApptTriage(e.target.value as TriageLevel)}
+                      className="w-full p-2.5 rounded-lg border border-pale-sage bg-white"
+                    >
+                      <option value="routine">Routine</option>
+                      <option value="priority">Priority</option>
+                      <option value="urgent">Urgent</option>
+                      <option value="emergency">Emergency</option>
+                    </select>
+                  </div>
+                </div>
+                <div className="grid grid-cols-2 gap-2">
+                  <div>
+                    <label className="block text-text-secondary font-medium mb-1">Symptoms</label>
+                    <input
+                      type="text"
+                      value={newApptSymptoms}
+                      onChange={(e) => setNewApptSymptoms(e.target.value)}
+                      placeholder="e.g. Fever, cough..."
+                      className="w-full p-2.5 rounded-lg border border-pale-sage bg-white"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-text-secondary font-medium mb-1">Duration</label>
+                    <input
+                      type="text"
+                      value={newApptDuration}
+                      onChange={(e) => setNewApptDuration(e.target.value)}
+                      placeholder="e.g. 2 days"
+                      className="w-full p-2.5 rounded-lg border border-pale-sage bg-white"
+                    />
+                  </div>
                 </div>
                 <div>
-                  <label className="block text-text-secondary font-medium mb-1">Visit Type</label>
+                  <label className="block text-text-secondary font-medium mb-1">Reason / Notes</label>
                   <input
                     type="text"
-                    defaultValue="Follow-up Consultation"
-                    id="new-appt-type"
+                    value={newApptReason}
+                    onChange={(e) => setNewApptReason(e.target.value)}
+                    placeholder="Symptoms or scheduling note..."
                     className="w-full p-2.5 rounded-lg border border-pale-sage bg-white"
                   />
                 </div>
 
+                {newApptError && (
+                  <div className="p-2.5 rounded-lg bg-rose-50 border border-rose-200 text-rose-800 text-[11px] font-medium">
+                    {newApptError}
+                  </div>
+                )}
+
                 <div className="pt-3">
                   <button
-                    onClick={() => {
-                      notify('Appointment created and added to schedule.')
-                      setShowNewApptModal(false)
-                    }}
-                    className="w-full py-2.5 rounded-lg bg-forest-green text-white font-medium hover:bg-forest-green/90 transition-colors"
+                    type="submit"
+                    disabled={newApptBusy || patients.length === 0 || doctors.length === 0}
+                    className="w-full py-2.5 rounded-lg bg-forest-green text-white font-medium hover:bg-forest-green/90 disabled:opacity-50 transition-colors"
                   >
-                    Confirm Booking
+                    {newApptBusy ? 'Saving Booking...' : 'Confirm Booking'}
                   </button>
                 </div>
+              </form>
+            </motion.div>
+          </div>
+        )}
+      </AnimatePresence>
+
+      {/* Daily Clinic Appointments & Token Report Modal */}
+      <AnimatePresence>
+        {showReportModal && (
+          <div className="fixed inset-0 bg-black/50 backdrop-blur-xs flex items-center justify-center z-50 p-4">
+            <motion.div
+              initial={{ opacity: 0, scale: 0.95 }}
+              animate={{ opacity: 1, scale: 1 }}
+              exit={{ opacity: 0, scale: 0.95 }}
+              className="bg-white rounded-2xl max-w-3xl w-full max-h-[88vh] overflow-y-auto p-6 border border-pale-sage shadow-2xl space-y-4 text-xs"
+            >
+              <div className="flex items-center justify-between border-b border-pale-sage pb-3">
+                <div>
+                  <h3 className="text-lg font-serif font-bold text-forest-green">
+                    Daily Appointment &amp; Token Report
+                  </h3>
+                  <p className="text-[11px] text-text-secondary">
+                    {activeClinic || 'City General Hospital'} • Date Filter: {apptDateFilter || 'All Recorded Dates'} • {filteredVisits.length} Appointments
+                  </p>
+                </div>
+                <button onClick={() => setShowReportModal(false)} className="text-stone-400 hover:text-stone-600">
+                  <XMarkIcon className="w-5 h-5" />
+                </button>
+              </div>
+
+              <div className="overflow-x-auto border border-pale-sage rounded-xl">
+                <table className="w-full text-left">
+                  <thead className="bg-[#F5F8F6] text-[10px] uppercase tracking-wider text-text-secondary">
+                    <tr>
+                      <th className="py-2 px-3">Token</th>
+                      <th className="py-2 px-3">Patient</th>
+                      <th className="py-2 px-3">Doctor</th>
+                      <th className="py-2 px-3">Date &amp; Time</th>
+                      <th className="py-2 px-3">Triage</th>
+                      <th className="py-2 px-3">Status</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-pale-sage/50">
+                    {filteredVisits.map((apt) => (
+                      <tr key={apt.id}>
+                        <td className="py-2 px-3 font-mono font-bold text-forest-green">{apt.token || '—'}</td>
+                        <td className="py-2 px-3 font-semibold text-stone-800">{apt.patientName}</td>
+                        <td className="py-2 px-3 text-stone-700">{apt.doctorName}</td>
+                        <td className="py-2 px-3 text-stone-600">{apt.date} • {apt.time}</td>
+                        <td className="py-2 px-3 capitalize">{apt.triageLevel || 'routine'}</td>
+                        <td className="py-2 px-3 font-semibold">{formatAppointmentStatusLabel(apt.status)}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+
+              <div className="flex justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    const headers = ['ID', 'Token', 'Patient', 'Doctor', 'Date', 'Time', 'Type', 'Triage', 'Status']
+                    const rows = filteredVisits.map((a) => [
+                      a.id,
+                      a.token || '',
+                      a.patientName,
+                      a.doctorName,
+                      a.date || '',
+                      a.time,
+                      a.type,
+                      a.triageLevel || 'routine',
+                      a.status,
+                    ])
+                    const csv = [headers, ...rows]
+                      .map((r) => r.map((cell) => `"${String(cell).replace(/"/g, '""')}"`).join(','))
+                      .join('\n')
+                    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' })
+                    const url = URL.createObjectURL(blob)
+                    const a = document.createElement('a')
+                    a.href = url
+                    a.download = `clinicops-appointments-${apptDateFilter || todayStr}.csv`
+                    document.body.appendChild(a)
+                    a.click()
+                    document.body.removeChild(a)
+                    URL.revokeObjectURL(url)
+                  }}
+                  className="px-4 py-2 rounded-lg border border-pale-sage text-forest-green font-semibold hover:bg-[#EFF5EE]"
+                >
+                  Export CSV
+                </button>
+                <button
+                  type="button"
+                  onClick={() => window.print()}
+                  className="px-4 py-2 rounded-lg bg-forest-green text-white font-semibold hover:bg-forest-green/90 inline-flex items-center gap-1.5"
+                >
+                  <PrinterIcon className="w-4 h-4" />
+                  <span>Print Report</span>
+                </button>
               </div>
             </motion.div>
           </div>
@@ -2004,9 +2861,13 @@ export default function FrontDesk() {
                   </button>
                   <button
                     type="button"
-                    onClick={() => {
-                      requeuePatient(showRequeueModal.item.id, showRequeueModal.note)
-                      notify(`Patient ${showRequeueModal.item.patientName} (Token ${showRequeueModal.item.token}) requeued to waiting list.`)
+                    onClick={async () => {
+                      const res = await requeuePatient(showRequeueModal.item.id, showRequeueModal.note)
+                      if (res.success) {
+                        notify(`Patient ${showRequeueModal.item.patientName} (Token ${showRequeueModal.item.token}) requeued to waiting list.`)
+                      } else {
+                        notify(res.error || 'Failed to requeue patient.', true)
+                      }
                       setShowRequeueModal(null)
                     }}
                     className="px-4 py-2 rounded-lg bg-forest-green hover:bg-forest-green/90 text-white text-xs font-semibold shadow-xs flex items-center gap-1.5"

@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react'
+import React, { useState, useEffect, useRef } from 'react'
 import { Sparkles, RotateCcw, User, Bot, Trophy, Volume2, VolumeX, ShieldCheck } from 'lucide-react'
 import { playGameSound } from './gameSounds'
 import confetti from 'canvas-confetti'
@@ -35,6 +35,7 @@ export default function TicTacToeGame({
   // Score record
   const [scores, setScores] = useState({ x: 0, o: 0, draws: 0 })
   const [hasAwardedPoints, setHasAwardedPoints] = useState(false)
+  const hasPlayedTieHornRef = useRef(false)
 
   // Check for winner
   const checkWinner = (currentBoard: BoardState): { winner: Player | 'draw' | null; line: number[] | null } => {
@@ -133,6 +134,14 @@ export default function TicTacToeGame({
     }
   }, [isXNext, gameMode, winner, board])
 
+  // Play funny tie horn exactly once when the tie result appears
+  useEffect(() => {
+    if (winner === 'draw' && !hasPlayedTieHornRef.current) {
+      hasPlayedTieHornRef.current = true
+      playGameSound('tieHorn', soundEnabled, soundVolume)
+    }
+  }, [winner, soundEnabled, soundVolume])
+
   const handleGameOver = (winResult: Player | 'draw', line: number[] | null) => {
     setWinner(winResult)
     setWinningLine(line)
@@ -152,7 +161,6 @@ export default function TicTacToeGame({
       playGameSound(gameMode === 'ai' ? 'wrong' : 'win', soundEnabled, soundVolume)
     } else {
       setScores(prev => ({ ...prev, draws: prev.draws + 1 }))
-      playGameSound('match', soundEnabled, soundVolume)
     }
   }
 
@@ -162,6 +170,7 @@ export default function TicTacToeGame({
     setWinner(null)
     setWinningLine(null)
     setHasAwardedPoints(false)
+    hasPlayedTieHornRef.current = false
     playGameSound('start', soundEnabled, soundVolume)
   }
 
@@ -252,9 +261,15 @@ export default function TicTacToeGame({
               ? 'bg-emerald-100 text-emerald-900 border border-emerald-300'
               : winner === 'O'
               ? 'bg-amber-100 text-amber-900 border border-amber-300'
-              : 'bg-stone-100 text-stone-800 border border-stone-300'
+              : 'bg-amber-50 text-amber-950 border border-amber-300 shadow-xs'
           }`}>
-            <Trophy className="w-4 h-4 text-emerald-700" />
+            {winner === 'draw' ? (
+              <span aria-hidden="true" className="text-lg leading-none">
+                📯
+              </span>
+            ) : (
+              <Trophy className="w-4 h-4 text-emerald-700" />
+            )}
             <span>
               {winner === 'X'
                 ? 'Player X Wins! +25 Health Points Earned!'
@@ -277,41 +292,57 @@ export default function TicTacToeGame({
       </div>
 
       {/* 3x3 Grid Board */}
-      <div className="w-full max-w-[340px] mx-auto aspect-square grid grid-cols-3 gap-3 p-3 bg-[#EFF5EE] rounded-3xl border-2 border-pale-sage shadow-inner">
-        {board.map((cell, idx) => {
-          const isWinningCell = winningLine?.includes(idx)
-          return (
-            <button
-              key={idx}
-              type="button"
-              onClick={() => handleClick(idx)}
-              disabled={!!cell || !!winner || (gameMode === 'ai' && !isXNext)}
-              className={`relative rounded-2xl flex items-center justify-center text-4xl sm:text-5xl font-serif font-bold transition-all select-none shadow-2xs ${
-                cell
-                  ? isWinningCell
-                    ? 'bg-emerald-500 text-white scale-105 shadow-md border-2 border-emerald-600'
-                    : 'bg-white text-forest-green border border-pale-sage'
-                  : 'bg-white/80 hover:bg-white text-transparent border border-pale-sage/60 hover:border-forest-green/40 hover:scale-[1.02] cursor-pointer'
-              }`}
-            >
-              {cell === 'X' && (
-                <span className={`animate-in zoom-in-75 duration-200 ${isWinningCell ? 'text-white' : 'text-[#1B3E2F]'}`}>
-                  ✕
-                </span>
-              )}
-              {cell === 'O' && (
-                <span className={`animate-in zoom-in-75 duration-200 ${isWinningCell ? 'text-white' : 'text-[#059669]'}`}>
-                  ○
-                </span>
-              )}
-              {!cell && !winner && (
-                <span className="opacity-0 group-hover:opacity-20 text-stone-300 text-2xl">
-                  {isXNext ? '✕' : '○'}
-                </span>
-              )}
-            </button>
-          )
-        })}
+      <div className="relative w-full max-w-[340px] mx-auto">
+        <div className="w-full aspect-square grid grid-cols-3 gap-3 p-3 bg-[#EFF5EE] rounded-3xl border-2 border-pale-sage shadow-inner">
+          {board.map((cell, idx) => {
+            const isWinningCell = winningLine?.includes(idx)
+            return (
+              <button
+                key={idx}
+                type="button"
+                onClick={() => handleClick(idx)}
+                disabled={!!cell || !!winner || (gameMode === 'ai' && !isXNext)}
+                className={`relative rounded-2xl flex items-center justify-center text-4xl sm:text-5xl font-serif font-bold transition-all select-none shadow-2xs ${
+                  cell
+                    ? isWinningCell
+                      ? 'bg-emerald-500 text-white scale-105 shadow-md border-2 border-emerald-600'
+                      : 'bg-white text-forest-green border border-pale-sage'
+                    : 'bg-white/80 hover:bg-white text-transparent border border-pale-sage/60 hover:border-forest-green/40 hover:scale-[1.02] cursor-pointer'
+                }`}
+              >
+                {cell === 'X' && (
+                  <span className={`animate-in zoom-in-75 duration-200 ${isWinningCell ? 'text-white' : 'text-[#1B3E2F]'}`}>
+                    ✕
+                  </span>
+                )}
+                {cell === 'O' && (
+                  <span className={`animate-in zoom-in-75 duration-200 ${isWinningCell ? 'text-white' : 'text-[#059669]'}`}>
+                    ○
+                  </span>
+                )}
+                {!cell && !winner && (
+                  <span className="opacity-0 group-hover:opacity-20 text-stone-300 text-2xl">
+                    {isXNext ? '✕' : '○'}
+                  </span>
+                )}
+              </button>
+            )
+          })}
+        </div>
+
+        {winner === 'draw' && (
+          <div className="absolute inset-0 flex items-center justify-center pointer-events-none">
+            <div className="w-28 h-28 sm:w-32 sm:h-32 rounded-full bg-amber-50/95 border-2 border-amber-300 shadow-lg flex items-center justify-center animate-in zoom-in-75 duration-300">
+              <span
+                role="img"
+                aria-label="Horn"
+                className="text-7xl sm:text-8xl leading-none select-none animate-bounce"
+              >
+                📯
+              </span>
+            </div>
+          </div>
+        )}
       </div>
 
       {/* Action Footer */}

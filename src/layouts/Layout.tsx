@@ -34,6 +34,7 @@ import {
   ShieldCheckIcon
 } from '@heroicons/react/24/outline'
 import ErrorBoundary from '../components/ErrorBoundary'
+import PointsCelebration from '../components/games/PointsCelebration'
 import { useData } from '../context/DataContext'
 
 interface LayoutProps {
@@ -71,8 +72,20 @@ export default function Layout({ children }: LayoutProps) {
     setActiveClinic,
     patients,
     appointments,
-    queue
+    queue,
+    notifications,
+    unreadNotificationCount,
+    markNotificationRead,
+    markAllNotificationsRead,
+    updateUserProfile,
+    activeAchievementEvent,
+    dismissAchievementEvent,
   } = useData()
+
+  const [isEditingProfile, setIsEditingProfile] = useState(false)
+  const [profileForm, setProfileForm] = useState({ name: '', phone: '', specialty: '', department: '' })
+  const [profileBusy, setProfileBusy] = useState(false)
+  const [profileFeedback, setProfileFeedback] = useState<{ text: string; isError?: boolean } | null>(null)
 
   // Normalize role
   const rawRole = (user?.role || 'patient').toLowerCase().replace('_', '')
@@ -150,13 +163,13 @@ export default function Layout({ children }: LayoutProps) {
       title: 'DOCTOR CLINICAL WORKSPACE',
       items: [
         { name: 'Doctor Dashboard', path: '/doctor/dashboard', icon: BeakerIcon },
-        { name: 'Today\'s Schedule', path: '/doctor/dashboard?tab=morning', icon: CalendarIcon },
-        { name: 'My Patients', path: '/doctor/dashboard?tab=patients', icon: UserGroupIcon },
-        { name: 'Queue', path: '/queue-management', icon: ClockIcon },
-        { name: 'Active Consultation', path: '/doctor/dashboard?action=consult', icon: ClipboardDocumentCheckIcon },
-        { name: 'Medical History', path: '/doctor/dashboard?action=history', icon: FolderIcon },
-        { name: 'Consultation Notes', path: '/doctor/dashboard?action=notes', icon: DocumentTextIcon },
-        { name: 'Completed Consultations', path: '/doctor/dashboard?tab=completed', icon: CheckCircleIcon },
+        { name: 'Today\'s Schedule', path: '/doctor/schedule', icon: CalendarIcon },
+        { name: 'My Patients', path: '/doctor/patients', icon: UserGroupIcon },
+        { name: 'Queue', path: '/doctor/queue', icon: ClockIcon },
+        { name: 'Active Consultation', path: '/doctor/consultation', icon: ClipboardDocumentCheckIcon },
+        { name: 'Medical History', path: '/doctor/medical-history', icon: FolderIcon },
+        { name: 'Consultation Notes', path: '/doctor/consultation-notes', icon: DocumentTextIcon },
+        { name: 'Completed Consultations', path: '/doctor/completed-consultations', icon: CheckCircleIcon },
       ]
     }
   ]
@@ -173,19 +186,40 @@ export default function Layout({ children }: LayoutProps) {
     currentRole === 'doctor' ? 'Doctor' :
     currentRole === 'frontdesk' ? 'Front Desk' : 'Patient'
 
-  // Filter items based on active search
+  // Filter items based on active search (patients, appointments, active queue tokens)
   const filteredSearchItems = [
     ...patients.map(p => ({
       title: p.name,
-      subtitle: `Patient • ABHA: ${p.abhaId || 'Not provided'} • Phone: ${p.phone}`,
-      path: currentRole === 'patient' ? '/patient/dashboard' : (currentRole === 'doctor' ? '/doctor/dashboard' : '/frontdesk/dashboard'),
+      subtitle: `Patient • ABHA: ${p.abhaId || 'Not provided'} • Phone: ${p.phone || 'Not recorded'}`,
+      path:
+        currentRole === 'patient'
+          ? '/patient/dashboard'
+          : currentRole === 'doctor'
+          ? `/doctor/patients?q=${encodeURIComponent(p.name)}`
+          : '/frontdesk/dashboard?action=search',
       category: 'Patients'
     })),
     ...appointments.map(a => ({
       title: `${a.type} with ${a.doctorName}`,
-      subtitle: `${a.patientName} • ${a.time} • Status: ${a.status}`,
-      path: currentRole === 'doctor' ? '/doctor/dashboard' : (currentRole === 'frontdesk' ? '/frontdesk/dashboard' : '/patient/dashboard'),
+      subtitle: `${a.patientName} • ${a.date || ''} ${a.time} • Status: ${a.status}`,
+      path:
+        currentRole === 'doctor'
+          ? `/doctor/schedule?q=${encodeURIComponent(a.patientName)}`
+          : currentRole === 'frontdesk'
+          ? '/frontdesk/dashboard?tab=upcoming'
+          : '/patient/dashboard?tab=appointments',
       category: 'Appointments'
+    })),
+    ...queue.map(q => ({
+      title: `Token ${q.token} • ${q.patientName}`,
+      subtitle: `${q.room || 'OPD'} • ${q.reason} • Queue: ${q.status}`,
+      path:
+        currentRole === 'doctor'
+          ? '/doctor/queue'
+          : currentRole === 'frontdesk'
+          ? '/frontdesk/dashboard'
+          : '/waiting-room',
+      category: 'Queue'
     })),
     ...(currentRole === 'patient' ? [
       { title: 'Balanced Eating Challenge', subtitle: 'Interactive Health Quiz • 5 questions', path: '/patient/health-games', category: 'Engagement' },
@@ -206,7 +240,34 @@ export default function Layout({ children }: LayoutProps) {
     // Handle aliases
     if (targetPath === '/patient/dashboard' && (location.pathname === '/patient/dashboard' || location.pathname === '/patient-dashboard')) return true
     if (targetPath === '/frontdesk/dashboard' && (location.pathname === '/frontdesk/dashboard' || location.pathname === '/front-desk' || location.pathname === '/front-desk/dashboard')) return true
-    if (targetPath === '/doctor/dashboard' && (location.pathname === '/doctor/dashboard' || location.pathname === '/doctor-dashboard')) return true
+    if (targetPath === '/doctor/dashboard') {
+      const hasLegacySubSection =
+        location.search.includes('tab=') ||
+        location.search.includes('view=') ||
+        location.search.includes('action=')
+      return (location.pathname === '/doctor/dashboard' || location.pathname === '/doctor-dashboard') && !hasLegacySubSection
+    }
+    if (targetPath === '/doctor/schedule') {
+      return location.pathname === '/doctor/schedule' || (location.pathname === '/doctor/dashboard' && (location.search.includes('view=schedule') || location.search.includes('tab=morning') || location.search.includes('tab=afternoon')))
+    }
+    if (targetPath === '/doctor/patients') {
+      return location.pathname === '/doctor/patients' || (location.pathname === '/doctor/dashboard' && (location.search.includes('tab=patients') || location.search.includes('view=patients')))
+    }
+    if (targetPath === '/doctor/queue') {
+      return location.pathname === '/doctor/queue' || (currentRole === 'doctor' && location.pathname === '/queue-management')
+    }
+    if (targetPath === '/doctor/consultation') {
+      return location.pathname === '/doctor/consultation' || (location.pathname === '/doctor/dashboard' && (location.search.includes('action=consult') || location.search.includes('action=followup')))
+    }
+    if (targetPath === '/doctor/medical-history') {
+      return location.pathname === '/doctor/medical-history' || (location.pathname === '/doctor/dashboard' && location.search.includes('action=history'))
+    }
+    if (targetPath === '/doctor/consultation-notes') {
+      return location.pathname === '/doctor/consultation-notes' || (location.pathname === '/doctor/dashboard' && location.search.includes('action=notes'))
+    }
+    if (targetPath === '/doctor/completed-consultations') {
+      return location.pathname === '/doctor/completed-consultations' || (location.pathname === '/doctor/dashboard' && location.search.includes('tab=completed'))
+    }
     if (targetPath === '/patient/travel-planner' && (location.pathname === '/travel-planner' || location.pathname === '/patient/travel-planner')) return true
     if (targetPath === '/patient/medical-research' && (location.pathname === '/medical-research' || location.pathname === '/patient/medical-research')) return true
     if (targetPath === '/patient/research-summary' && (location.pathname === '/research-summary' || location.pathname === '/patient/research-summary')) return true
@@ -334,16 +395,33 @@ export default function Layout({ children }: LayoutProps) {
                   ACCOUNT
                 </p>
                 <nav className="space-y-1">
-                  <button
-                    onClick={() => {
-                      setIsSidebarOpen(false)
-                      setIsProfileModalOpen(true)
-                    }}
-                    className="w-full flex items-center space-x-3 px-3.5 py-2.5 rounded-xl text-sm font-medium text-[#5A6D62] hover:bg-[#EFF5EE] hover:text-[#1B3E2F] transition-colors text-left"
-                  >
-                    <IdentificationIcon className="w-4 h-4 text-[#5A6D62]" />
-                    <span>My Profile</span>
-                  </button>
+                  {currentRole === 'doctor' ? (
+                    <Link
+                      to="/doctor/profile"
+                      onClick={() => setIsSidebarOpen(false)}
+                      className={`
+                        flex items-center space-x-3 px-3.5 py-2.5 rounded-xl text-sm font-medium transition-all duration-150
+                        ${location.pathname === '/doctor/profile'
+                          ? 'bg-[#1B3E2F] text-white shadow-xs font-semibold'
+                          : 'text-[#5A6D62] hover:bg-[#EFF5EE] hover:text-[#1B3E2F]'
+                        }
+                      `}
+                    >
+                      <IdentificationIcon className={`w-4 h-4 flex-shrink-0 ${location.pathname === '/doctor/profile' ? 'text-white' : 'text-[#5A6D62]'}`} />
+                      <span>My Profile</span>
+                    </Link>
+                  ) : (
+                    <button
+                      onClick={() => {
+                        setIsSidebarOpen(false)
+                        setIsProfileModalOpen(true)
+                      }}
+                      className="w-full flex items-center space-x-3 px-3.5 py-2.5 rounded-xl text-sm font-medium text-[#5A6D62] hover:bg-[#EFF5EE] hover:text-[#1B3E2F] transition-colors text-left"
+                    >
+                      <IdentificationIcon className="w-4 h-4 text-[#5A6D62]" />
+                      <span>My Profile</span>
+                    </button>
+                  )}
                   <button
                     onClick={handleLogout}
                     className="w-full flex items-center space-x-3 px-3.5 py-2.5 rounded-xl text-sm font-medium text-rose-600 hover:bg-rose-50 transition-colors text-left"
@@ -441,36 +519,73 @@ export default function Layout({ children }: LayoutProps) {
               {/* Notifications Button */}
               <div className="relative">
                 <button
+                  type="button"
+                  aria-label="Clinical notifications"
                   onClick={() => setIsNotificationsOpen(!isNotificationsOpen)}
                   className="p-2 rounded-xl text-[#5A6D62] hover:bg-[#EFF5EE] hover:text-[#1B3E2F] transition-colors relative"
                 >
                   <BellIcon className="w-5 h-5" />
-                  <span className="absolute top-1.5 right-1.5 w-2 h-2 bg-emerald-500 rounded-full animate-ping"></span>
-                  <span className="absolute top-1.5 right-1.5 w-2 h-2 bg-emerald-600 rounded-full"></span>
+                  {unreadNotificationCount > 0 && (
+                    <>
+                      <span className="absolute top-1.5 right-1.5 w-2 h-2 bg-emerald-500 rounded-full animate-ping"></span>
+                      <span className="absolute top-1.5 right-1.5 w-2 h-2 bg-emerald-600 rounded-full"></span>
+                    </>
+                  )}
                 </button>
 
-                {/* Notifications Dropdown */}
+                {/* Notifications Dropdown (live SQLite notifications) */}
                 {isNotificationsOpen && (
                   <div className="absolute right-0 mt-2 w-80 bg-white border border-[#E2ECE4] rounded-2xl shadow-xl p-4 z-50 animate-in fade-in zoom-in-95 duration-150">
                     <div className="flex items-center justify-between pb-3 border-b border-[#E2ECE4] mb-3">
                       <span className="text-xs font-bold text-[#1B3E2F] uppercase tracking-wider">Clinical Notifications</span>
-                      <span className="text-[10px] text-emerald-700 bg-emerald-50 px-2 py-0.5 rounded-full font-bold">2 New</span>
+                      <div className="flex items-center gap-2">
+                        <span className="text-[10px] text-emerald-700 bg-emerald-50 px-2 py-0.5 rounded-full font-bold">
+                          {unreadNotificationCount} New
+                        </span>
+                        {unreadNotificationCount > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => void markAllNotificationsRead()}
+                            className="text-[10px] font-semibold text-[#1B3E2F] hover:underline"
+                          >
+                            Mark all read
+                          </button>
+                        )}
+                      </div>
                     </div>
-                    <div className="space-y-3">
-                      <div className="flex items-start space-x-3 p-2 rounded-xl hover:bg-[#EFF5EE] transition-colors">
-                        <div className="w-2 h-2 rounded-full bg-emerald-500 mt-1.5 shrink-0"></div>
-                        <div>
-                          <p className="text-xs font-bold text-[#1E2D25]">Queue Synchronization Active</p>
-                          <p className="text-[11px] text-[#5A6D62] mt-0.5">Real-time room routing and sequential tokens operational.</p>
+                    <div className="space-y-2 max-h-72 overflow-y-auto pr-0.5">
+                      {notifications.length === 0 ? (
+                        <div className="py-6 text-center text-xs text-[#5A6D62]">
+                          No new clinical notifications right now.
                         </div>
-                      </div>
-                      <div className="flex items-start space-x-3 p-2 rounded-xl hover:bg-[#EFF5EE] transition-colors">
-                        <div className="w-2 h-2 rounded-full bg-blue-500 mt-1.5 shrink-0"></div>
-                        <div>
-                          <p className="text-xs font-bold text-[#1E2D25]">Ayushman Bharat Digital Health</p>
-                          <p className="text-[11px] text-[#5A6D62] mt-0.5">ABHA numbers are verified live through ABDM. Patients without a verified ABHA can still register.</p>
-                        </div>
-                      </div>
+                      ) : (
+                        notifications.slice(0, 12).map((notif) => (
+                          <button
+                            key={notif.id}
+                            type="button"
+                            onClick={() => void markNotificationRead(notif.id)}
+                            className={`w-full text-left flex items-start space-x-3 p-2.5 rounded-xl transition-colors ${
+                              notif.isRead ? 'hover:bg-[#FAF9F5] opacity-75' : 'bg-[#EFF5EE]/70 hover:bg-[#EFF5EE]'
+                            }`}
+                          >
+                            <div
+                              className={`w-2 h-2 rounded-full mt-1.5 shrink-0 ${
+                                notif.type === 'cancellation'
+                                  ? 'bg-rose-500'
+                                  : notif.type === 'check_in'
+                                  ? 'bg-emerald-500'
+                                  : notif.type === 'intercom'
+                                  ? 'bg-amber-500'
+                                  : 'bg-blue-500'
+                              }`}
+                            />
+                            <div className="min-w-0 flex-1">
+                              <p className="text-xs font-bold text-[#1E2D25] truncate">{notif.title}</p>
+                              <p className="text-[11px] text-[#5A6D62] mt-0.5 leading-snug">{notif.message}</p>
+                            </div>
+                          </button>
+                        ))
+                      )}
                     </div>
                   </div>
                 )}
@@ -509,7 +624,11 @@ export default function Layout({ children }: LayoutProps) {
                       <button
                         onClick={() => {
                           setIsProfileMenuOpen(false)
-                          setIsProfileModalOpen(true)
+                          if (currentRole === 'doctor') {
+                            navigate('/doctor/profile')
+                          } else {
+                            setIsProfileModalOpen(true)
+                          }
                         }}
                         className="w-full flex items-center space-x-2 px-2.5 py-2 text-xs font-semibold text-[#1E2D25] hover:bg-[#EFF5EE] rounded-lg transition-colors text-left"
                       >
@@ -683,20 +802,141 @@ export default function Layout({ children }: LayoutProps) {
               )}
             </div>
 
+            {profileFeedback && !isEditingProfile && (
+              <p className={`mt-3 text-[11px] font-semibold ${profileFeedback.isError ? 'text-rose-700' : 'text-emerald-700'}`}>
+                {profileFeedback.text}
+              </p>
+            )}
+
             <div className="mt-6 flex gap-3">
-              <button
-                onClick={() => setIsProfileModalOpen(false)}
-                className="flex-1 bg-[#1B3E2F] text-white py-2.5 rounded-xl font-medium text-xs hover:bg-[#143024] transition-colors"
-              >
-                Close
-              </button>
-              <button
-                onClick={handleLogout}
-                className="px-4 py-2.5 bg-rose-50 text-rose-700 hover:bg-rose-100 rounded-xl font-medium text-xs transition-colors"
-              >
-                Sign Out
-              </button>
+              {!isEditingProfile ? (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setProfileForm({
+                        name: user?.name || '',
+                        phone: user?.phone || '',
+                        specialty: user?.specialty || '',
+                        department: user?.department || '',
+                      })
+                      setProfileFeedback(null)
+                      setIsEditingProfile(true)
+                    }}
+                    className="px-4 py-2.5 border border-[#E2ECE4] text-[#1B3E2F] hover:bg-[#EFF5EE] rounded-xl font-medium text-xs transition-colors"
+                  >
+                    Edit Profile
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setIsProfileModalOpen(false)}
+                    className="flex-1 bg-[#1B3E2F] text-white py-2.5 rounded-xl font-medium text-xs hover:bg-[#143024] transition-colors"
+                  >
+                    Close
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleLogout}
+                    className="px-4 py-2.5 bg-rose-50 text-rose-700 hover:bg-rose-100 rounded-xl font-medium text-xs transition-colors"
+                  >
+                    Sign Out
+                  </button>
+                </>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setIsEditingProfile(false)
+                    setProfileFeedback(null)
+                  }}
+                  className="w-full py-2.5 border border-[#E2ECE4] text-[#5A6D62] hover:bg-stone-50 rounded-xl font-medium text-xs"
+                >
+                  Cancel Editing
+                </button>
+              )}
             </div>
+
+            {isEditingProfile && (
+              <form
+                onSubmit={async (e) => {
+                  e.preventDefault()
+                  setProfileBusy(true)
+                  setProfileFeedback(null)
+                  const res = await updateUserProfile({
+                    name: profileForm.name.trim(),
+                    phone: profileForm.phone.trim(),
+                    ...(currentRole === 'doctor'
+                      ? {
+                          specialty: profileForm.specialty.trim(),
+                          department: profileForm.department.trim(),
+                        }
+                      : {}),
+                  })
+                  setProfileBusy(false)
+                  if (!res.success) {
+                    setProfileFeedback({ text: res.error || 'Could not update profile.', isError: true })
+                    return
+                  }
+                  setProfileFeedback({ text: 'Profile saved to database.' })
+                  setIsEditingProfile(false)
+                }}
+                className="mt-4 pt-4 border-t border-[#E2ECE4] space-y-3 text-xs"
+              >
+                <div>
+                  <label className="block text-[11px] font-bold text-[#5A6D62] mb-1">Full Name</label>
+                  <input
+                    type="text"
+                    required
+                    value={profileForm.name}
+                    onChange={(e) => setProfileForm({ ...profileForm, name: e.target.value })}
+                    className="w-full p-2 rounded-xl border border-[#E2ECE4] bg-[#FAF9F5]"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] font-bold text-[#5A6D62] mb-1">Contact Number</label>
+                  <input
+                    type="text"
+                    value={profileForm.phone}
+                    onChange={(e) => setProfileForm({ ...profileForm, phone: e.target.value })}
+                    className="w-full p-2 rounded-xl border border-[#E2ECE4] bg-[#FAF9F5]"
+                  />
+                </div>
+                {currentRole === 'doctor' && (
+                  <div className="grid grid-cols-2 gap-2">
+                    <div>
+                      <label className="block text-[11px] font-bold text-[#5A6D62] mb-1">Specialization</label>
+                      <input
+                        type="text"
+                        value={profileForm.specialty}
+                        onChange={(e) => setProfileForm({ ...profileForm, specialty: e.target.value })}
+                        className="w-full p-2 rounded-xl border border-[#E2ECE4] bg-[#FAF9F5]"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] font-bold text-[#5A6D62] mb-1">Department / Room</label>
+                      <input
+                        type="text"
+                        value={profileForm.department}
+                        onChange={(e) => setProfileForm({ ...profileForm, department: e.target.value })}
+                        className="w-full p-2 rounded-xl border border-[#E2ECE4] bg-[#FAF9F5]"
+                      />
+                    </div>
+                  </div>
+                )}
+                {profileFeedback && (
+                  <p className={`text-[11px] font-semibold ${profileFeedback.isError ? 'text-rose-700' : 'text-emerald-700'}`}>
+                    {profileFeedback.text}
+                  </p>
+                )}
+                <button
+                  type="submit"
+                  disabled={profileBusy}
+                  className="w-full bg-[#1B3E2F] text-white py-2.5 rounded-xl font-semibold text-xs hover:bg-[#143024] disabled:opacity-50"
+                >
+                  {profileBusy ? 'Saving...' : 'Save Profile Changes'}
+                </button>
+              </form>
+            )}
           </div>
         </div>
       )}
@@ -739,6 +979,21 @@ export default function Layout({ children }: LayoutProps) {
           </div>
         </div>
       )}
+
+      <PointsCelebration
+        event={
+          activeAchievementEvent
+            ? {
+                id: activeAchievementEvent.id,
+                type: 'achievement',
+                points: activeAchievementEvent.badge.points,
+                title: activeAchievementEvent.badge.title,
+                subtitle: activeAchievementEvent.badge.description,
+              }
+            : null
+        }
+        onDismiss={dismissAchievementEvent}
+      />
     </div>
   )
 }

@@ -14,7 +14,8 @@ import {
   ArrowPathIcon
 } from '@heroicons/react/24/outline'
 import { useData } from '../context/DataContext'
-import { apiAbha, AbhaStatus } from '../utils/api'
+import { apiAbha, AbhaStatus, AbhaLoginMethod, AbhaOtpSystem } from '../utils/api'
+import { validateAadhaar } from '../utils/verhoeff'
 
 type WorkspaceRole = 'patient' | 'doctor' | 'frontdesk'
 
@@ -38,15 +39,21 @@ export default function Login() {
   const [error, setError] = useState('')
   const [successMsg, setSuccessMsg] = useState('')
 
-  // ABHA sign-in is a two-step ABDM flow: request an Aadhaar OTP, then verify
+  // ABHA sign-in is a two-step ABDM flow: request an OTP via ABDM, then verify
   // it. No ClinicOps password is involved and no session is created until
   // ABDM confirms the OTP.
+  const [abhaAuthMethod, setAbhaAuthMethod] = useState<AbhaLoginMethod>('abha-number')
+  const [abhaOtpSystem, setAbhaOtpSystem] = useState<AbhaOtpSystem>('aadhaar')
+  const [abhaAddress, setAbhaAddress] = useState('')
+  const [abhaMobile, setAbhaMobile] = useState('')
+  const [abhaAadhaar, setAbhaAadhaar] = useState('')
   const [abhaStep, setAbhaStep] = useState<'identify' | 'verify'>('identify')
   const [abhaChallengeId, setAbhaChallengeId] = useState('')
   const [abhaOtp, setAbhaOtp] = useState('')
   const [maskedAbha, setMaskedAbha] = useState('')
   const [abhaStatus, setAbhaStatus] = useState<AbhaStatus | null>(null)
   const [notLinkedAbha, setNotLinkedAbha] = useState('')
+  const [notLinkedAddress, setNotLinkedAddress] = useState('')
   const [resendCooldown, setResendCooldown] = useState(0)
   const [resendCount, setResendCount] = useState(0)
 
@@ -94,31 +101,77 @@ export default function Login() {
     setAbhaOtp('')
     setMaskedAbha('')
     setNotLinkedAbha('')
+    setNotLinkedAddress('')
     setResendCooldown(0)
     setResendCount(0)
     setError('')
     setSuccessMsg('')
   }
 
+  const formatApiError = (res: { error?: string; code?: string; upstreamCode?: string; requestId?: string }, fallback: string) => {
+    const base = res.error || fallback
+    if (import.meta.env.DEV && (res.upstreamCode || res.requestId || res.code)) {
+      const tags = [res.code, res.upstreamCode ? `ABDM:${res.upstreamCode}` : null, res.requestId ? `req:${res.requestId.slice(0, 8)}` : null]
+        .filter(Boolean)
+        .join(' • ')
+      return tags ? `${base} [${tags}]` : base
+    }
+    return base
+  }
+
   const handleRequestAbhaOtp = async () => {
     setError('')
     setSuccessMsg('')
     setNotLinkedAbha('')
+    setNotLinkedAddress('')
 
-    if (abhaNumber.replace(/[^0-9]/g, '').length !== 14) {
-      setError('Please enter a valid 14-digit ABHA number (format: XX-XXXX-XXXX-XXXX).')
-      return
+    let identifier = ''
+    let otpSystem: AbhaOtpSystem = abhaOtpSystem
+
+    if (abhaAuthMethod === 'abha-number') {
+      if (abhaNumber.replace(/[^0-9]/g, '').length !== 14) {
+        setError('Please enter a valid 14-digit ABHA number (format: XX-XXXX-XXXX-XXXX).')
+        return
+      }
+      identifier = abhaNumber.trim()
+    } else if (abhaAuthMethod === 'abha-address') {
+      const trimmedAddr = abhaAddress.trim().toLowerCase()
+      if (!/^[\w.\-]{3,64}@(abha|sbx|ndhm)$/i.test(trimmedAddr)) {
+        setError('Please enter a valid ABHA address (e.g. name@sbx or name@abdm).')
+        return
+      }
+      identifier = trimmedAddr
+    } else if (abhaAuthMethod === 'mobile') {
+      const cleanMob = abhaMobile.replace(/\D/g, '')
+      if (cleanMob.length !== 10) {
+        setError('Please enter a valid 10-digit mobile number linked to your ABHA.')
+        return
+      }
+      identifier = cleanMob
+      otpSystem = 'abdm'
+    } else if (abhaAuthMethod === 'aadhaar') {
+      const check = validateAadhaar(abhaAadhaar)
+      if (!check.valid || !check.clean) {
+        setError(check.error || 'Please enter a valid 12-digit Aadhaar number.')
+        return
+      }
+      identifier = check.clean
+      otpSystem = 'aadhaar'
     }
 
     setIsLoading(true)
     try {
-      const response = await requestAbhaLoginOtp(abhaNumber.trim())
+      const response = await requestAbhaLoginOtp({
+        identifier,
+        loginMethod: abhaAuthMethod,
+        otpSystem,
+      })
       if (!response.success || !response.data) {
-        setError(response.error || 'ABDM could not send an OTP for this ABHA number.')
+        setError(formatApiError(response, 'ABDM could not send an OTP for this ABHA identifier.'))
         return
       }
       setAbhaChallengeId(response.data.challengeId)
-      setMaskedAbha(response.data.maskedAbha || abhaNumber.trim())
+      setMaskedAbha(response.data.maskedAbha || identifier)
       setAbhaStep('verify')
       setAbhaOtp('')
       setResendCooldown(60)
@@ -138,9 +191,9 @@ export default function Login() {
       if (response.success && response.data) {
         setResendCooldown(60)
         setResendCount(response.data.resendCount)
-        setSuccessMsg(response.data.message || 'A fresh OTP has been sent to your registered mobile.')
+        setSuccessMsg(response.data.message || 'A fresh OTP has been requested from ABDM.')
       } else {
-        setError(response.error || 'Failed to resend OTP.')
+        setError(formatApiError(response, 'Failed to resend OTP.'))
       }
     } finally {
       setIsLoading(false)
@@ -151,6 +204,7 @@ export default function Login() {
     setError('')
     setSuccessMsg('')
     setNotLinkedAbha('')
+    setNotLinkedAddress('')
 
     if (!/^\d{6}$/.test(abhaOtp.trim())) {
       setError('Enter the 6-digit OTP sent by ABDM.')
@@ -162,9 +216,11 @@ export default function Login() {
       const result = await signInWithAbha(abhaChallengeId, abhaOtp.trim())
       if (!result.success || !result.user) {
         if (result.code === 'ABHA_NOT_LINKED') {
-          setNotLinkedAbha(abhaNumber.replace(/[^0-9]/g, ''))
+          const verifiedNum = result.raw?.abha_number || abhaNumber
+          setNotLinkedAbha(String(verifiedNum || '').replace(/[^0-9]/g, ''))
+          setNotLinkedAddress(result.raw?.abha_address || abhaAddress.trim())
         }
-        setError(result.error || 'ABDM did not confirm this OTP. Please request a new code.')
+        setError(formatApiError(result, 'ABDM did not confirm this OTP. Please request a new code.'))
         return
       }
 
@@ -198,7 +254,7 @@ export default function Login() {
 
     setIsLoading(true)
     try {
-      const result = await signIn(email.trim().toLowerCase(), password)
+      const result = await signIn(email.trim().toLowerCase(), password, selectedRole)
 
       if (!result.success || !result.user) {
         setError(result.error || 'Unable to sign in. Please try again.')
@@ -206,13 +262,7 @@ export default function Login() {
       }
 
       const workspace = workspaceFor(result.user.role)
-      const requestedWorkspace = selectedRole === 'doctor' ? 'Doctor' : selectedRole === 'frontdesk' ? 'Front Desk' : 'Patient'
-
-      setSuccessMsg(
-        workspace.label === requestedWorkspace
-          ? `Welcome, ${result.user.name}! Opening your ${workspace.label} workspace…`
-          : `This account belongs to the ${workspace.label} workspace. Opening it now…`
-      )
+      setSuccessMsg(`Welcome, ${result.user.name}! Opening your ${workspace.label} workspace…`)
     } finally {
       setIsLoading(false)
     }
@@ -375,11 +425,11 @@ export default function Login() {
           </div>
         )}
 
-        {notLinkedAbha && (
+        {(notLinkedAbha || notLinkedAddress) && (
           <div className="mb-4 p-3 rounded-xl bg-amber-50 border border-amber-200 text-amber-900 text-xs text-center space-y-2">
             <p className="font-semibold">ABDM verified this ABHA, but it is not linked to a ClinicOps patient account yet.</p>
             <Link
-              to={`/signup?abha=${notLinkedAbha}`}
+              to={`/signup?${notLinkedAbha ? `abha=${encodeURIComponent(notLinkedAbha)}` : `abha_address=${encodeURIComponent(notLinkedAddress)}`}`}
               className="inline-block px-3 py-1.5 rounded-lg bg-forest-green text-white text-[11px] font-bold"
             >
               Create a patient account and link it
@@ -399,18 +449,18 @@ export default function Login() {
         <form onSubmit={handleSubmit} className="space-y-4">
           {selectedRole === 'patient' && loginMethod === 'abha' ? (
             <>
-              {abhaStatus && !abhaStatus.configured && abhaStatus.environment === 'production' && (
+              {abhaStatus && !abhaStatus.configured && (
                 <div className="p-3 rounded-xl bg-amber-50 border border-amber-200 text-[11px] text-amber-900 leading-relaxed">
-                  <p className="font-bold mb-1">Production ABDM verification is not configured</p>
+                  <p className="font-bold mb-1">ABDM {abhaStatus.environment === 'production' ? 'Production' : 'Sandbox'} verification is not configured</p>
                   <p className="mb-1">
-                    This server is missing <span className="font-mono">{abhaStatus.missing.join(', ')}</span>.
+                    Configure <span className="font-mono">{abhaStatus.missing.join(', ')}</span> in the backend environment to enable live ABDM OTP login.
                   </p>
                 </div>
               )}
 
               {abhaStatus?.configured && (
                 <div className="flex items-center justify-between text-[10px] text-stone-500">
-                  <span>Identity provider: ABDM (ABHA)</span>
+                  <span>Identity provider: ABDM (ABHA V3)</span>
                   <span
                     className={`font-bold px-2 py-0.5 rounded-full ${
                       abhaStatus.environment === 'production'
@@ -418,42 +468,165 @@ export default function Login() {
                         : 'bg-blue-50 text-blue-800'
                     }`}
                   >
-                    {abhaStatus.environment === 'production' ? 'Production' : 'Sandbox'}
+                    {abhaStatus.environment === 'production' ? 'Production' : 'ABDM Sandbox'}
                   </span>
                 </div>
               )}
 
               {abhaStep === 'identify' ? (
-                <div>
-                  <div className="flex items-center justify-between mb-1.5">
-                    <label className="text-xs font-semibold text-stone-800">
-                      Ayushman Bharat ABHA Number *
+                <div className="space-y-3">
+                  <div>
+                    <label className="block text-[11px] font-semibold text-stone-700 mb-1.5">
+                      Sign-in Identifier Type
                     </label>
-                    <span className="text-[10px] text-emerald-800 font-bold bg-emerald-50 px-2 py-0.5 rounded-full">
-                      14-Digit Format
-                    </span>
+                    <div className="grid grid-cols-2 gap-1.5">
+                      {[
+                        { id: 'abha-number', label: 'ABHA Number' },
+                        { id: 'abha-address', label: 'ABHA Address' },
+                        { id: 'mobile', label: 'Mobile Number' },
+                        { id: 'aadhaar', label: 'Aadhaar Number' },
+                      ].map((opt) => (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() => {
+                            setAbhaAuthMethod(opt.id as AbhaLoginMethod)
+                            setAbhaOtpSystem(opt.id === 'abha-address' || opt.id === 'mobile' ? 'abdm' : 'aadhaar')
+                            setError('')
+                          }}
+                          className={`py-1.5 px-2 rounded-lg text-[11px] font-bold border transition-all ${
+                            abhaAuthMethod === opt.id
+                              ? 'bg-[#EFF5EE] border-forest-green text-forest-green'
+                              : 'bg-white border-stone-200 text-stone-600 hover:border-forest-green'
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      ))}
+                    </div>
                   </div>
-                  <div className="relative">
-                    <ShieldCheckIcon className="w-4 h-4 text-emerald-700 absolute left-3.5 top-3" />
-                    <input
-                      type="text"
-                      required
-                      inputMode="numeric"
-                      autoComplete="off"
-                      value={abhaNumber}
-                      onChange={(e) => handleAbhaChange(e.target.value)}
-                      placeholder="XX-XXXX-XXXX-XXXX"
-                      className="w-full pl-10 pr-4 py-2.5 rounded-xl border border-stone-200 bg-[#FAFAFA] font-mono text-xs text-stone-800 focus:outline-hidden focus:border-forest-green focus:bg-white"
-                    />
-                  </div>
-                  <p className="text-[10px] text-[#5A6D62] mt-1.5 leading-relaxed">
-                    ABDM sends an Aadhaar OTP to the mobile number linked with this ABHA. A ClinicOps
-                    password is not used for ABHA sign-in.
-                    {abhaStatus?.environment === 'sandbox' && (
-                      <span className="block mt-1 text-emerald-800 font-semibold">
-                        💡 Sandbox active: use OTP <span className="font-mono font-bold">123456</span> to verify.
-                      </span>
-                    )}
+
+                  {(abhaAuthMethod === 'abha-number' || abhaAuthMethod === 'abha-address') && (
+                    <div>
+                      <label className="block text-[11px] font-semibold text-stone-700 mb-1">
+                        OTP Delivery Channel
+                      </label>
+                      <div className="grid grid-cols-2 gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => setAbhaOtpSystem('aadhaar')}
+                          className={`py-1.5 px-2 rounded-lg text-[11px] font-semibold border ${
+                            abhaOtpSystem === 'aadhaar'
+                              ? 'bg-emerald-50 border-emerald-600 text-emerald-900'
+                              : 'bg-white border-stone-200 text-stone-600'
+                          }`}
+                        >
+                          Aadhaar OTP (UIDAI)
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setAbhaOtpSystem('abdm')}
+                          className={`py-1.5 px-2 rounded-lg text-[11px] font-semibold border ${
+                            abhaOtpSystem === 'abdm'
+                              ? 'bg-emerald-50 border-emerald-600 text-emerald-900'
+                              : 'bg-white border-stone-200 text-stone-600'
+                          }`}
+                        >
+                          ABHA Mobile OTP (ABDM)
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  {abhaAuthMethod === 'abha-number' && (
+                    <div>
+                      <div className="flex items-center justify-between mb-1.5">
+                        <label className="text-xs font-semibold text-stone-800">
+                          14-Digit ABHA Number *
+                        </label>
+                        <span className="text-[10px] text-emerald-800 font-bold bg-emerald-50 px-2 py-0.5 rounded-full">
+                          XX-XXXX-XXXX-XXXX
+                        </span>
+                      </div>
+                      <div className="relative">
+                        <ShieldCheckIcon className="w-4 h-4 text-emerald-700 absolute left-3.5 top-3" />
+                        <input
+                          type="text"
+                          required
+                          inputMode="numeric"
+                          autoComplete="off"
+                          value={abhaNumber}
+                          onChange={(e) => handleAbhaChange(e.target.value)}
+                          placeholder="XX-XXXX-XXXX-XXXX"
+                          className="w-full pl-10 pr-4 py-2.5 rounded-xl border border-stone-200 bg-[#FAFAFA] font-mono text-xs text-stone-800 focus:outline-hidden focus:border-forest-green focus:bg-white"
+                        />
+                      </div>
+                    </div>
+                  )}
+
+                  {abhaAuthMethod === 'abha-address' && (
+                    <div>
+                      <div className="flex items-center justify-between mb-1.5">
+                        <label className="text-xs font-semibold text-stone-800">
+                          ABHA Address *
+                        </label>
+                        <span className="text-[10px] text-emerald-800 font-bold bg-emerald-50 px-2 py-0.5 rounded-full">
+                          @sbx / @abdm
+                        </span>
+                      </div>
+                      <div className="relative">
+                        <IdentificationIcon className="w-4 h-4 text-emerald-700 absolute left-3.5 top-3" />
+                        <input
+                          type="text"
+                          required
+                          autoComplete="off"
+                          value={abhaAddress}
+                          onChange={(e) => setAbhaAddress(e.target.value)}
+                          placeholder="e.g. name@sbx"
+                          className="w-full pl-10 pr-4 py-2.5 rounded-xl border border-stone-200 bg-[#FAFAFA] font-mono text-xs text-stone-800 focus:outline-hidden focus:border-forest-green focus:bg-white"
+                        />
+                      </div>
+                    </div>
+                  )}
+
+                  {abhaAuthMethod === 'mobile' && (
+                    <div>
+                      <label className="block text-xs font-semibold text-stone-800 mb-1.5">
+                        ABHA-Registered Mobile Number *
+                      </label>
+                      <input
+                        type="tel"
+                        required
+                        inputMode="numeric"
+                        maxLength={10}
+                        value={abhaMobile}
+                        onChange={(e) => setAbhaMobile(e.target.value.replace(/\D/g, '').slice(0, 10))}
+                        placeholder="10-digit mobile number"
+                        className="w-full px-4 py-2.5 rounded-xl border border-stone-200 bg-[#FAFAFA] font-mono text-xs text-stone-800 focus:outline-hidden focus:border-forest-green focus:bg-white"
+                      />
+                    </div>
+                  )}
+
+                  {abhaAuthMethod === 'aadhaar' && (
+                    <div>
+                      <label className="block text-xs font-semibold text-stone-800 mb-1.5">
+                        12-Digit Aadhaar Number *
+                      </label>
+                      <input
+                        type="text"
+                        required
+                        inputMode="numeric"
+                        maxLength={12}
+                        value={abhaAadhaar}
+                        onChange={(e) => setAbhaAadhaar(e.target.value.replace(/\D/g, '').slice(0, 12))}
+                        placeholder="12-digit Aadhaar number"
+                        className="w-full px-4 py-2.5 rounded-xl border border-stone-200 bg-[#FAFAFA] font-mono text-xs text-stone-800 focus:outline-hidden focus:border-forest-green focus:bg-white"
+                      />
+                    </div>
+                  )}
+
+                  <p className="text-[10px] text-[#5A6D62] leading-relaxed">
+                    ABDM dispatches a 6-digit OTP to your registered mobile via {abhaOtpSystem === 'abdm' ? 'ABDM' : 'UIDAI'}. A ClinicOps password is not used for ABHA sign-in.
                   </p>
                 </div>
               ) : (
@@ -461,32 +634,8 @@ export default function Login() {
                   <div className="p-3 rounded-xl bg-[#EFF5EE] border border-[#E2ECE4] text-xs">
                     <p className="font-bold text-[#1B3E2F]">Verify the OTP sent by ABDM</p>
                     <p className="text-[11px] text-[#5A6D62] mt-0.5 leading-relaxed">
-                      Requested for <span className="font-mono font-bold">{maskedAbha}</span>.
+                      Requested for <span className="font-mono font-bold">{maskedAbha}</span>. Enter the 6-digit OTP sent to your registered mobile number.
                     </p>
-                    {abhaStatus?.environment === 'sandbox' ? (
-                      <div className="mt-2 p-2.5 rounded-lg bg-emerald-100/80 border border-emerald-300 text-emerald-950 text-[11px] leading-relaxed space-y-1">
-                        <p className="font-bold flex items-center gap-1.5 text-emerald-900">
-                          <span>📱 Sandbox Mode Active</span>
-                        </p>
-                        <p>
-                          No physical SMS is sent to your phone in sandbox testing. Please enter test OTP:
-                        </p>
-                        <div className="pt-0.5">
-                          <button
-                            type="button"
-                            onClick={() => setAbhaOtp('123456')}
-                            className="font-mono font-bold text-xs bg-white px-2 py-1 rounded-md border border-emerald-400 text-emerald-800 hover:bg-emerald-50 shadow-xs cursor-pointer inline-flex items-center gap-1.5"
-                          >
-                            <span>123456</span>
-                            <span className="text-[10px] font-sans text-emerald-600 font-normal">(click to autofill)</span>
-                          </button>
-                        </div>
-                      </div>
-                    ) : (
-                      <p className="text-[11px] text-[#5A6D62] mt-0.5 leading-relaxed">
-                        The code is sent to the mobile number registered against this ABHA&apos;s Aadhaar.
-                      </p>
-                    )}
                   </div>
                   <div>
                     <label className="block text-xs font-semibold text-stone-800 mb-1.5">
@@ -611,7 +760,7 @@ export default function Login() {
             </p>
           ) : (
             <p className="text-center text-[10px] text-stone-500">
-              Your workspace is chosen by the role stored on your account.
+              Sign in using an account registered for the {selectedRole === 'doctor' ? 'Doctor' : selectedRole === 'frontdesk' ? 'Front Desk' : 'Patient'} module.
             </p>
           )}
         </form>
@@ -647,7 +796,7 @@ export default function Login() {
                 onClick={() => fillDemoAccount('frontdesk')}
                 className="text-left py-1 px-2 rounded-lg hover:bg-white transition-colors flex justify-between"
               >
-                <span><strong>Front Desk:</strong> Olivia Martin</span>
+                <span><strong>Front Desk:</strong> Anjali Mehta</span>
                 <span className="text-forest-green font-semibold">frontdesk@clinicops.com</span>
               </button>
               <button
@@ -655,7 +804,7 @@ export default function Login() {
                 onClick={() => fillDemoAccount('doctor')}
                 className="text-left py-1 px-2 rounded-lg hover:bg-white transition-colors flex justify-between"
               >
-                <span><strong>Doctor:</strong> Dr. Elena Cooper</span>
+                <span><strong>Doctor:</strong> Dr. Pratik Sharma</span>
                 <span className="text-forest-green font-semibold">doctor@clinicops.com</span>
               </button>
             </div>

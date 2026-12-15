@@ -15,7 +15,7 @@ import {
   GlobeAltIcon
 } from '@heroicons/react/24/outline'
 import { useData } from '../context/DataContext'
-import { apiAbha, AbhaStatus } from '../utils/api'
+import { apiAbha, AbhaStatus, AbhaOtpSystem } from '../utils/api'
 import { validateAadhaar } from '../utils/verhoeff'
 
 const ABDM_CONSENT_TEXTS: Record<'en' | 'hi' | 'mr' | 'bn', { title: string; text: string }> = {
@@ -53,6 +53,9 @@ export default function Signup() {
   // ABHA is optional. It is only marked verified after ABDM confirms an OTP
   // and the server issues a short-lived verification proof.
   const [abhaNumber, setAbhaNumber] = useState('')
+  const [existingIdType, setExistingIdType] = useState<'abha-number' | 'abha-address'>('abha-number')
+  const [existingOtpSystem, setExistingOtpSystem] = useState<AbhaOtpSystem>('aadhaar')
+  const [existingAbhaAddressInput, setExistingAbhaAddressInput] = useState('')
   const [abhaStatus, setAbhaStatus] = useState<AbhaStatus | null>(null)
   const [abhaChoice, setAbhaChoice] = useState<'none' | 'existing' | 'create'>('none')
   const [abhaAction, setAbhaAction] = useState<'existing' | 'create' | null>(null)
@@ -138,7 +141,7 @@ export default function Signup() {
     const raw = val.replace(/[^0-9]/g, '').slice(0, 12)
     setAadhaarNumber(raw)
     if (raw.length === 12) {
-      const result = validateAadhaar(raw, { allowDeveloperDemo: true })
+      const result = validateAadhaar(raw)
       if (!result.valid) {
         setAadhaarError(result.error || 'Invalid Aadhaar number (Verhoeff checksum failed).')
       } else {
@@ -156,8 +159,16 @@ export default function Signup() {
     })
 
     const prefill = searchParams.get('abha')?.replace(/[^0-9]/g, '').slice(0, 14) || ''
+    const prefillAddr = searchParams.get('abha_address')?.trim() || ''
     if (prefill.length === 14) {
       setAbhaNumber(formatAbha(prefill))
+      setExistingIdType('abha-number')
+      setAbhaChoice('existing')
+      setAbhaAction('existing')
+    } else if (prefillAddr.includes('@')) {
+      setExistingAbhaAddressInput(prefillAddr)
+      setExistingIdType('abha-address')
+      setExistingOtpSystem('abdm')
       setAbhaChoice('existing')
       setAbhaAction('existing')
     }
@@ -210,17 +221,34 @@ export default function Signup() {
     setReturningPatientInfo(null)
   }
 
+  const formatAbhaError = (res: { error?: string; code?: string; upstreamCode?: string; requestId?: string }, fallback: string) => {
+    const base = res.error || fallback
+    if (import.meta.env.DEV && (res.upstreamCode || res.requestId || res.code)) {
+      const tags = [res.code, res.upstreamCode ? `ABDM:${res.upstreamCode}` : null, res.requestId ? `req:${res.requestId.slice(0, 8)}` : null]
+        .filter(Boolean)
+        .join(' • ')
+      return tags ? `${base} [${tags}]` : base
+    }
+    return base
+  }
+
   const requestAbhaOtp = async () => {
     setAbhaError('')
     setAbhaInfo('')
     setReturningPatientInfo(null)
 
-    if (abhaAction === 'existing' && abhaNumber.replace(/[^0-9]/g, '').length !== 14) {
-      setAbhaError('Enter a 14-digit ABHA number before requesting an OTP.')
-      return
+    if (abhaAction === 'existing') {
+      if (existingIdType === 'abha-number' && abhaNumber.replace(/[^0-9]/g, '').length !== 14) {
+        setAbhaError('Enter a 14-digit ABHA number before requesting an OTP.')
+        return
+      }
+      if (existingIdType === 'abha-address' && !/^[\w.\-]{3,64}@(abha|sbx|ndhm)$/i.test(existingAbhaAddressInput.trim())) {
+        setAbhaError('Enter a valid ABHA address (e.g. name@sbx or name@abdm).')
+        return
+      }
     }
     if (abhaAction === 'create') {
-      const vResult = validateAadhaar(aadhaarNumber, { allowDeveloperDemo: true })
+      const vResult = validateAadhaar(aadhaarNumber)
       if (!vResult.valid) {
         setAbhaError(vResult.error || 'Invalid Aadhaar number (Verhoeff checksum failed).')
         return
@@ -235,18 +263,25 @@ export default function Signup() {
     try {
       const response =
         abhaAction === 'existing'
-          ? await apiAbha.requestVerifyOtp(abhaNumber.trim())
+          ? await apiAbha.requestVerifyOtp({
+              identifier: existingIdType === 'abha-address' ? existingAbhaAddressInput.trim() : abhaNumber.trim(),
+              loginMethod: existingIdType,
+              otpSystem: existingOtpSystem,
+            })
           : await apiAbha.requestEnrollmentOtp(aadhaarNumber)
 
       if (!response.success || !response.data) {
-        setAbhaError(response.error || 'ABDM could not send an OTP. Please try again.')
+        if (response.code === 'ABHA_ALREADY_LINKED' || response.raw?.returningPatient) {
+          setReturningPatientInfo(response.raw?.returningPatient || { name: 'Existing Patient' })
+        }
+        setAbhaError(formatAbhaError(response, 'ABDM could not send an OTP. Please try again.'))
         return
       }
 
       setAbhaChallengeId(response.data.challengeId)
       setMaskedAbha(
         abhaAction === 'existing'
-          ? response.data.maskedAbha || abhaNumber.trim()
+          ? response.data.maskedAbha || (existingIdType === 'abha-address' ? existingAbhaAddressInput.trim() : abhaNumber.trim())
           : 'the mobile number linked with your Aadhaar'
       )
       setAbhaOtp('')
@@ -323,7 +358,7 @@ export default function Signup() {
         setCommMobileStep('verified')
         setCommMobileMsg('Communication mobile successfully verified with ABDM.')
       } else {
-        setAbhaError(res.error || 'Invalid mobile OTP.')
+        setAbhaError(formatAbhaError(res, 'Invalid mobile OTP.'))
       }
     } finally {
       setCommMobileBusy(false)
@@ -338,10 +373,13 @@ export default function Signup() {
     setAddressChecking(true)
     setAddressCheckMsg('')
     try {
-      const handle = customAddress.includes('@') ? customAddress : `${customAddress}@sbx`
+      const suffix = abhaStatus?.environment === 'production' ? 'abdm' : 'sbx'
+      const handle = customAddress.includes('@') ? customAddress : `${customAddress}@${suffix}`
       const res = await apiAbha.checkAbhaAddressAvailability(handle)
       if (res.success && res.data) {
-        setAddressCheckMsg(res.data.available ? `✓ ${handle} is available!` : `✗ ${handle} is taken. Try another.`)
+        setAddressCheckMsg(res.data.available ? `✓ ${res.data.abhaAddress} is available!` : `✗ ${res.data.abhaAddress} is taken. Try another.`)
+      } else {
+        setAddressCheckMsg(res.error || 'Could not check availability with ABDM.')
       }
     } finally {
       setAddressChecking(false)
@@ -359,39 +397,51 @@ export default function Signup() {
     }
 
     if (abhaAction === 'create' && !sameMobile && commMobileStep !== 'verified') {
-      setAbhaError('Please verify your communication mobile number before completing ABHA creation.')
+      setAbhaError('Please verify your alternate communication mobile number via ABDM OTP before completing ABHA creation.')
       return
     }
 
     setAbhaBusy(true)
     try {
+      const suffix = abhaStatus?.environment === 'production' ? 'abdm' : 'sbx'
       const finalAddress = isCustomAddress
-        ? (customAddress.trim() ? (customAddress.includes('@') ? customAddress.trim() : `${customAddress.trim()}@sbx`) : undefined)
+        ? (customAddress.trim() ? (customAddress.includes('@') ? customAddress.trim() : `${customAddress.trim()}@${suffix}`) : undefined)
         : (selectedAddress || undefined)
 
       const response =
         abhaAction === 'existing'
           ? await apiAbha.verifyExistingAbha(abhaChallengeId, abhaOtp.trim())
-          : await apiAbha.verifyEnrollmentOtp(abhaChallengeId, abhaOtp.trim(), finalAddress, '1.4', consentLang)
+          : await apiAbha.verifyEnrollmentOtp(
+              abhaChallengeId,
+              abhaOtp.trim(),
+              finalAddress,
+              '1.4',
+              consentLang,
+              !sameMobile ? commMobile : undefined
+            )
 
       if (!response.success || !response.data) {
-        if (response.code === 'ABHA_ALREADY_LINKED' || (response as any).returningPatient) {
-          setReturningPatientInfo((response as any).returningPatient || { name: 'Existing Patient' })
-          setAbhaError(response.error || 'This ABHA number is already linked to a ClinicOps account.')
+        if (response.code === 'ABHA_ALREADY_LINKED' || response.raw?.returningPatient) {
+          setReturningPatientInfo(response.raw?.returningPatient || { name: 'Existing Patient' })
+          setAbhaError(response.error || 'This ABHA identity is already linked to a ClinicOps account.')
         } else {
-          setAbhaError(response.error || 'ABDM did not confirm this OTP. Please request a new one.')
+          setAbhaError(formatAbhaError(response, 'ABDM did not confirm this OTP. Please request a new one.'))
         }
         return
       }
 
-      setAbhaNumber(response.data.abhaNumber)
+      if (response.data.abhaNumber) setAbhaNumber(response.data.abhaNumber)
       setAbhaVerificationToken(response.data.verificationToken)
       setVerifiedAbhaName(response.data.name || '')
       setAbhaAddress(response.data.abhaAddress || finalAddress || '')
+      if (response.data.name && !name.trim()) setName(response.data.name)
+      if (response.data.dateOfBirth && !dob) setDob(response.data.dateOfBirth)
       setAbhaOtp('')
       setAbhaStep('verified')
       setAbhaInfo(
-        response.data.isNew === true
+        response.data.addressWarning
+          ? `ABHA verified (${response.data.addressWarning})`
+          : response.data.isNew === true
           ? 'ABHA created and verified with ABDM.'
           : 'ABHA verified with ABDM.'
       )
@@ -426,14 +476,10 @@ export default function Signup() {
       return
     }
     if (abhaChoice === 'existing') {
-      if (abhaNumber.trim()) {
-        const cleanAbha = abhaNumber.replace(/[^0-9]/g, '')
-        if (cleanAbha.length !== 14) {
-          setError('An ABHA number must be 14 digits (format: XX-XXXX-XXXX-XXXX). Select "I don\'t have an ABHA number" if you do not have one.')
-          return
-        }
-      } else {
-        setError('Please enter your 14-digit ABHA number or select "I don\'t have an ABHA number".')
+      const hasNumber = abhaNumber.replace(/[^0-9]/g, '').length === 14
+      const hasAddr = /^[\w.\-]{3,64}@(abha|sbx|ndhm)$/i.test(existingAbhaAddressInput.trim() || abhaAddress.trim())
+      if (!hasNumber && !hasAddr) {
+        setError('Please enter a valid 14-digit ABHA number or ABHA address, or select "I don\'t have an ABHA number".')
         return
       }
       if (abhaStep === 'otp') {
@@ -470,6 +516,7 @@ export default function Signup() {
         address: address.trim() || undefined,
         emergency_contact: emergencyContact.trim() || undefined,
         abha_id: abhaChoice === 'none' ? undefined : (abhaNumber.trim() || undefined),
+        abha_address: abhaChoice === 'none' ? undefined : (abhaAddress.trim() || existingAbhaAddressInput.trim() || undefined),
         abha_verification_token: abhaChoice === 'none' ? undefined : (abhaVerificationToken || undefined),
         consent_version: '1.4',
         consent_language: consentLang,
@@ -555,7 +602,7 @@ export default function Signup() {
                   required
                   value={name}
                   onChange={(e) => setName(e.target.value)}
-                  placeholder="e.g. Yukta Ravindra Thakur"
+                  placeholder="e.g. John Doe"
                   className="w-full pl-10 pr-4 py-2.5 rounded-xl border border-stone-200 bg-[#FAFAFA] text-xs text-stone-800 placeholder-stone-400 focus:outline-hidden focus:border-forest-green focus:bg-white"
                 />
               </div>
@@ -820,24 +867,6 @@ export default function Signup() {
                     <p className="text-[11px] text-stone-700">
                       Enter the 6-digit OTP sent by ABDM to <strong>{maskedAbha}</strong>.
                     </p>
-                    {abhaStatus?.environment === 'sandbox' && (
-                      <div className="p-2.5 rounded-lg bg-emerald-100/80 border border-emerald-300 text-emerald-950 text-[11px] leading-relaxed space-y-1">
-                        <p className="font-bold text-emerald-900">📱 Sandbox Mode Active</p>
-                        <p>
-                          No physical SMS is sent in sandbox mode. Use test verification code:
-                        </p>
-                        <div>
-                          <button
-                            type="button"
-                            onClick={() => setAbhaOtp('123456')}
-                            className="font-mono font-bold text-xs bg-white px-2 py-1 rounded-md border border-emerald-400 text-emerald-800 hover:bg-emerald-50 shadow-xs cursor-pointer inline-flex items-center gap-1.5"
-                          >
-                            <span>123456</span>
-                            <span className="text-[10px] font-sans text-emerald-600 font-normal">(click to autofill)</span>
-                          </button>
-                        </div>
-                      </div>
-                    )}
                     <div className="relative">
                       <ShieldCheckIcon className="w-4 h-4 text-stone-400 absolute left-3.5 top-3" />
                       <input
@@ -895,39 +924,121 @@ export default function Signup() {
                     </div>
                   </div>
                 ) : (
-                  <div className="space-y-2">
-                    <div>
-                      <div className="flex items-center justify-between mb-1">
-                        <label className="block text-xs font-semibold text-stone-800">
-                          14-Digit ABHA Number
-                        </label>
-                        {abhaStatus && !abhaStatus.configured ? (
-                          <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-amber-100 text-amber-900 border border-amber-200">
-                            Verification unavailable
-                          </span>
-                        ) : (
-                          <span className="text-[10px] font-semibold text-[#5A6D62]">
-                            Format: XX-XXXX-XXXX-XXXX
-                          </span>
-                        )}
-                      </div>
-                      <div className="relative">
-                        <IdentificationIcon className="w-4 h-4 text-stone-400 absolute left-3.5 top-3" />
-                        <input
-                          type="text"
-                          inputMode="numeric"
-                          autoComplete="off"
-                          value={abhaNumber}
-                          onChange={(e) => handleAbhaChange(e.target.value)}
-                          placeholder="XX-XXXX-XXXX-XXXX"
-                          className="w-full pl-10 pr-4 py-2.5 rounded-xl border border-stone-200 bg-[#FAFAFA] font-mono text-xs text-stone-800 placeholder-stone-400 focus:outline-hidden focus:border-forest-green focus:bg-white"
-                        />
-                      </div>
+                  <div className="space-y-2.5">
+                    <div className="grid grid-cols-2 gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setExistingIdType('abha-number')
+                          setExistingOtpSystem('aadhaar')
+                          setAbhaError('')
+                        }}
+                        className={`py-1.5 px-2 rounded-lg text-[11px] font-bold border ${
+                          existingIdType === 'abha-number'
+                            ? 'bg-[#EFF5EE] border-forest-green text-forest-green'
+                            : 'bg-white border-stone-200 text-stone-600'
+                        }`}
+                      >
+                        Verify via ABHA Number
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setExistingIdType('abha-address')
+                          setExistingOtpSystem('abdm')
+                          setAbhaError('')
+                        }}
+                        className={`py-1.5 px-2 rounded-lg text-[11px] font-bold border ${
+                          existingIdType === 'abha-address'
+                            ? 'bg-[#EFF5EE] border-forest-green text-forest-green'
+                            : 'bg-white border-stone-200 text-stone-600'
+                        }`}
+                      >
+                        Verify via ABHA Address
+                      </button>
                     </div>
 
-                    {abhaStatus && !abhaStatus.configured && abhaStatus.environment === 'production' && (
+                    <div className="grid grid-cols-2 gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => setExistingOtpSystem('aadhaar')}
+                        className={`py-1 px-2 rounded-lg text-[10px] font-semibold border ${
+                          existingOtpSystem === 'aadhaar'
+                            ? 'bg-emerald-50 border-emerald-600 text-emerald-900'
+                            : 'bg-white border-stone-200 text-stone-600'
+                        }`}
+                      >
+                        Aadhaar OTP (UIDAI)
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setExistingOtpSystem('abdm')}
+                        className={`py-1 px-2 rounded-lg text-[10px] font-semibold border ${
+                          existingOtpSystem === 'abdm'
+                            ? 'bg-emerald-50 border-emerald-600 text-emerald-900'
+                            : 'bg-white border-stone-200 text-stone-600'
+                        }`}
+                      >
+                        ABHA Mobile OTP (ABDM)
+                      </button>
+                    </div>
+
+                    {existingIdType === 'abha-number' ? (
+                      <div>
+                        <div className="flex items-center justify-between mb-1">
+                          <label className="block text-xs font-semibold text-stone-800">
+                            14-Digit ABHA Number
+                          </label>
+                          {abhaStatus && !abhaStatus.configured ? (
+                            <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-amber-100 text-amber-900 border border-amber-200">
+                              Verification unavailable
+                            </span>
+                          ) : (
+                            <span className="text-[10px] font-semibold text-[#5A6D62]">
+                              Format: XX-XXXX-XXXX-XXXX
+                            </span>
+                          )}
+                        </div>
+                        <div className="relative">
+                          <IdentificationIcon className="w-4 h-4 text-stone-400 absolute left-3.5 top-3" />
+                          <input
+                            type="text"
+                            inputMode="numeric"
+                            autoComplete="off"
+                            value={abhaNumber}
+                            onChange={(e) => handleAbhaChange(e.target.value)}
+                            placeholder="XX-XXXX-XXXX-XXXX"
+                            className="w-full pl-10 pr-4 py-2.5 rounded-xl border border-stone-200 bg-[#FAFAFA] font-mono text-xs text-stone-800 placeholder-stone-400 focus:outline-hidden focus:border-forest-green focus:bg-white"
+                          />
+                        </div>
+                      </div>
+                    ) : (
+                      <div>
+                        <div className="flex items-center justify-between mb-1">
+                          <label className="block text-xs font-semibold text-stone-800">
+                            ABHA Address
+                          </label>
+                          <span className="text-[10px] font-semibold text-[#5A6D62]">
+                            e.g. name@sbx / name@abdm
+                          </span>
+                        </div>
+                        <div className="relative">
+                          <IdentificationIcon className="w-4 h-4 text-stone-400 absolute left-3.5 top-3" />
+                          <input
+                            type="text"
+                            autoComplete="off"
+                            value={existingAbhaAddressInput}
+                            onChange={(e) => setExistingAbhaAddressInput(e.target.value)}
+                            placeholder="name@sbx"
+                            className="w-full pl-10 pr-4 py-2.5 rounded-xl border border-stone-200 bg-[#FAFAFA] font-mono text-xs text-stone-800 placeholder-stone-400 focus:outline-hidden focus:border-forest-green focus:bg-white"
+                          />
+                        </div>
+                      </div>
+                    )}
+
+                    {abhaStatus && !abhaStatus.configured && (
                       <div className="p-3 rounded-xl bg-amber-50 border border-amber-200 text-[11px] text-amber-900 leading-relaxed">
-                        <p className="font-bold mb-0.5">Production ABDM verification is unconfigured</p>
+                        <p className="font-bold mb-0.5">ABDM verification is unconfigured</p>
                         <p>
                           This server is missing <span className="font-mono">{abhaStatus.missing.join(', ')}</span>.
                         </p>
@@ -938,19 +1049,19 @@ export default function Signup() {
                       <button
                         type="button"
                         onClick={requestAbhaOtp}
-                        disabled={abhaBusy || abhaNumber.replace(/[^0-9]/g, '').length !== 14}
+                        disabled={
+                          abhaBusy ||
+                          (existingIdType === 'abha-number'
+                            ? abhaNumber.replace(/[^0-9]/g, '').length !== 14
+                            : !/^[\w.\-]{3,64}@(abha|sbx|ndhm)$/i.test(existingAbhaAddressInput.trim()))
+                        }
                         className="w-full py-2.5 rounded-xl bg-forest-green text-white text-[11px] font-bold hover:bg-forest-green/90 transition-all flex items-center justify-center gap-1.5 disabled:opacity-50"
                       >
                         <ShieldCheckIcon className="w-3.5 h-3.5" />
                         {abhaBusy ? 'Requesting ABDM OTP…' : 'Send ABDM OTP to Verify'}
                       </button>
                       <p className="text-[10px] text-[#5A6D62] mt-1 text-center">
-                        ABDM sends a 6-digit OTP to the mobile number registered against this ABHA's Aadhaar.
-                        {abhaStatus?.environment === 'sandbox' && (
-                          <span className="block mt-0.5 text-emerald-800 font-semibold">
-                            💡 Sandbox active: use OTP <span className="font-mono font-bold">123456</span> to verify.
-                          </span>
-                        )}
+                        ABDM sends a 6-digit OTP to the mobile number registered against this ABHA via {existingOtpSystem === 'abdm' ? 'ABDM' : 'UIDAI'}.
                       </p>
                     </div>
                   </div>
@@ -1017,23 +1128,6 @@ export default function Signup() {
                       Enter the 6-digit Aadhaar OTP sent by ABDM to <strong>{maskedAbha}</strong>.
                     </p>
 
-                    {abhaStatus?.environment === 'sandbox' && (
-                      <div className="p-2.5 rounded-lg bg-emerald-100/80 border border-emerald-300 text-emerald-950 text-[11px] leading-relaxed space-y-1">
-                        <p className="font-bold text-emerald-900">📱 Sandbox Mode Active</p>
-                        <p>No physical SMS is sent in sandbox mode. Use test verification code:</p>
-                        <div>
-                          <button
-                            type="button"
-                            onClick={() => setAbhaOtp('123456')}
-                            className="font-mono font-bold text-xs bg-white px-2 py-1 rounded-md border border-emerald-400 text-emerald-800 hover:bg-emerald-50 shadow-xs cursor-pointer inline-flex items-center gap-1.5"
-                          >
-                            <span>123456</span>
-                            <span className="text-[10px] font-sans text-emerald-600 font-normal">(click to autofill)</span>
-                          </button>
-                        </div>
-                      </div>
-                    )}
-
                     <div className="relative">
                       <ShieldCheckIcon className="w-4 h-4 text-stone-400 absolute left-3.5 top-3" />
                       <input
@@ -1086,23 +1180,29 @@ export default function Signup() {
 
                       {!isCustomAddress ? (
                         <div className="space-y-1">
-                          <p className="text-[10px] text-[#5A6D62]">Select a recommended ABHA handle:</p>
-                          <div className="grid grid-cols-2 gap-1.5">
-                            {(suggestedAddresses.length > 0 ? suggestedAddresses : ['patient.health@sbx', 'patient.care@sbx']).slice(0, 4).map((addr) => (
-                              <button
-                                key={addr}
-                                type="button"
-                                onClick={() => setSelectedAddress(addr)}
-                                className={`py-1.5 px-2 text-[11px] font-mono rounded-lg border text-left truncate cursor-pointer transition-all ${
-                                  selectedAddress === addr
-                                    ? 'bg-emerald-50 border-forest-green text-forest-green font-bold ring-1 ring-forest-green/20'
-                                    : 'bg-white border-stone-200 text-stone-700 hover:border-forest-green'
-                                }`}
-                              >
-                                {selectedAddress === addr ? '✓ ' : ''}{addr}
-                              </button>
-                            ))}
-                          </div>
+                          <p className="text-[10px] text-[#5A6D62]">Select an ABDM-suggested ABHA handle (optional):</p>
+                          {suggestedAddresses.length > 0 ? (
+                            <div className="grid grid-cols-2 gap-1.5">
+                              {suggestedAddresses.slice(0, 4).map((addr) => (
+                                <button
+                                  key={addr}
+                                  type="button"
+                                  onClick={() => setSelectedAddress(addr)}
+                                  className={`py-1.5 px-2 text-[11px] font-mono rounded-lg border text-left truncate cursor-pointer transition-all ${
+                                    selectedAddress === addr
+                                      ? 'bg-emerald-50 border-forest-green text-forest-green font-bold ring-1 ring-forest-green/20'
+                                      : 'bg-white border-stone-200 text-stone-700 hover:border-forest-green'
+                                  }`}
+                                >
+                                  {selectedAddress === addr ? '✓ ' : ''}{addr}
+                                </button>
+                              ))}
+                            </div>
+                          ) : (
+                            <p className="text-[10px] text-[#5A6D62] italic">
+                              No suggestions returned yet — you can proceed or choose a custom handle.
+                            </p>
+                          )}
                         </div>
                       ) : (
                         <div className="space-y-1">
@@ -1133,11 +1233,111 @@ export default function Signup() {
                       )}
                     </div>
 
+                    {/* Communication Mobile Verification (active once Aadhaar OTP txnId exists) */}
+                    <div className="space-y-1.5 pt-2 border-t border-[#E2ECE4]">
+                      <label className="block text-xs font-semibold text-stone-800">
+                        Communication Mobile Number
+                      </label>
+                      <div className="space-y-1 text-xs text-stone-700">
+                        <label className="flex items-center gap-2 cursor-pointer">
+                          <input
+                            type="radio"
+                            name="commMobileRadio"
+                            checked={sameMobile}
+                            onChange={() => {
+                              setSameMobile(true)
+                              setCommMobileStep('input')
+                            }}
+                            className="text-forest-green"
+                          />
+                          <span>Use my Aadhaar-linked mobile number</span>
+                        </label>
+                        <label className="flex items-center gap-2 cursor-pointer">
+                          <input
+                            type="radio"
+                            name="commMobileRadio"
+                            checked={!sameMobile}
+                            onChange={() => setSameMobile(false)}
+                            className="text-forest-green"
+                          />
+                          <span>Use a different communication mobile</span>
+                        </label>
+                      </div>
+
+                      {!sameMobile && (
+                        <div className="p-2.5 rounded-xl bg-amber-50/70 border border-amber-200 space-y-2 mt-1">
+                          <p className="text-[10px] text-amber-900">
+                            An alternate communication mobile requires verification via ABDM Mobile OTP.
+                          </p>
+                          {commMobileStep === 'verified' ? (
+                            <div className="flex items-center gap-1.5 text-emerald-800 text-xs font-bold bg-white p-2 rounded-lg border border-emerald-300">
+                              <CheckCircleIcon className="w-4 h-4 text-emerald-600" />
+                              <span>Alternate Mobile ({commMobile}) Verified with ABDM</span>
+                            </div>
+                          ) : commMobileStep === 'otp' ? (
+                            <div className="space-y-2">
+                              <span className="font-semibold text-[11px] text-stone-700 block">6-digit Mobile OTP:</span>
+                              <div className="relative">
+                                <input
+                                  type="text"
+                                  inputMode="numeric"
+                                  maxLength={6}
+                                  value={commMobileOtp}
+                                  onChange={(e) => setCommMobileOtp(e.target.value.replace(/[^0-9]/g, '').slice(0, 6))}
+                                  placeholder="6-digit OTP"
+                                  className="w-full px-3 py-1.5 rounded-lg border border-amber-300 bg-white font-mono text-xs tracking-wider"
+                                />
+                              </div>
+                              <div className="flex gap-2">
+                                <button
+                                  type="button"
+                                  onClick={handleVerifyCommMobileOtp}
+                                  disabled={commMobileBusy || commMobileOtp.length !== 6}
+                                  className="px-3 py-1.5 bg-forest-green text-white rounded-lg text-xs font-bold disabled:opacity-50 cursor-pointer"
+                                >
+                                  {commMobileBusy ? 'Verifying…' : 'Verify Mobile OTP'}
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setCommMobileStep('input')}
+                                  className="px-2 py-1.5 border border-stone-300 text-xs rounded-lg cursor-pointer"
+                                >
+                                  Change
+                                </button>
+                              </div>
+                            </div>
+                          ) : (
+                            <div className="flex gap-2">
+                              <input
+                                type="tel"
+                                maxLength={10}
+                                value={commMobile}
+                                onChange={(e) => setCommMobile(e.target.value.replace(/[^0-9]/g, '').slice(0, 10))}
+                                placeholder="10-digit mobile number"
+                                className="flex-1 px-3 py-1.5 rounded-lg border border-amber-300 bg-white text-xs font-mono"
+                              />
+                              <button
+                                type="button"
+                                onClick={handleRequestCommMobileOtp}
+                                disabled={commMobileBusy || commMobile.length !== 10}
+                                className="px-3 py-1.5 bg-forest-green text-white rounded-lg text-xs font-bold disabled:opacity-50 cursor-pointer"
+                              >
+                                {commMobileBusy ? 'Sending…' : 'Send Mobile OTP'}
+                              </button>
+                            </div>
+                          )}
+                          {commMobileMsg && (
+                            <p className="text-[10px] text-emerald-800 font-semibold">{commMobileMsg}</p>
+                          )}
+                        </div>
+                      )}
+                    </div>
+
                     <div className="flex gap-2 pt-1">
                       <button
                         type="button"
                         onClick={verifyAbhaOtp}
-                        disabled={abhaBusy || abhaOtp.length !== 6}
+                        disabled={abhaBusy || abhaOtp.length !== 6 || (!sameMobile && commMobileStep !== 'verified')}
                         className="flex-1 py-2 rounded-xl bg-forest-green text-white text-[11px] font-bold disabled:opacity-50 cursor-pointer"
                       >
                         {abhaBusy ? 'Confirming Enrolment…' : 'Confirm & Create ABHA'}
@@ -1183,7 +1383,7 @@ export default function Signup() {
                         </p>
                       ) : (
                         <p className="text-[10px] text-[#5A6D62] mt-1">
-                          Encrypted and forwarded directly to ABDM to request OTP. Never stored on ClinicOps servers.
+                          Encrypted with ABDM&apos;s RSA public key and forwarded directly to ABDM to request OTP. Never stored on ClinicOps servers.
                         </p>
                       )}
                     </div>
@@ -1240,119 +1440,10 @@ export default function Signup() {
                       </div>
                     </div>
 
-                    {/* Communication Mobile Verification (CRT_ABHA_108 & CRT_ABHA_109) */}
-                    <div className="space-y-1.5 pt-1">
-                      <label className="block text-xs font-semibold text-stone-800">
-                        Communication Mobile Number
-                      </label>
-                      <div className="space-y-1 text-xs text-stone-700">
-                        <label className="flex items-center gap-2 cursor-pointer">
-                          <input
-                            type="radio"
-                            name="commMobileRadio"
-                            checked={sameMobile}
-                            onChange={() => {
-                              setSameMobile(true)
-                              setCommMobileStep('input')
-                            }}
-                            className="text-forest-green"
-                          />
-                          <span>Use my Aadhaar-linked mobile number</span>
-                        </label>
-                        <label className="flex items-center gap-2 cursor-pointer">
-                          <input
-                            type="radio"
-                            name="commMobileRadio"
-                            checked={!sameMobile}
-                            onChange={() => setSameMobile(false)}
-                            className="text-forest-green"
-                          />
-                          <span>Use a different communication mobile</span>
-                        </label>
-                      </div>
-
-                      {!sameMobile && (
-                        <div className="p-2.5 rounded-xl bg-amber-50/70 border border-amber-200 space-y-2 mt-1">
-                          <p className="text-[10px] text-amber-900">
-                            Per ABDM CRT_ABHA_108/109, an alternate communication mobile requires mobile OTP verification.
-                          </p>
-                          {commMobileStep === 'verified' ? (
-                            <div className="flex items-center gap-1.5 text-emerald-800 text-xs font-bold bg-white p-2 rounded-lg border border-emerald-300">
-                              <CheckCircleIcon className="w-4 h-4 text-emerald-600" />
-                              <span>Alternate Mobile ({commMobile}) Verified with ABDM</span>
-                            </div>
-                          ) : commMobileStep === 'otp' ? (
-                            <div className="space-y-2">
-                              <div className="flex items-center justify-between text-[11px]">
-                                <span className="font-semibold text-stone-700">6-digit Mobile OTP:</span>
-                                <button
-                                  type="button"
-                                  onClick={() => setCommMobileOtp('123456')}
-                                  className="text-[10px] text-forest-green font-bold bg-white px-2 py-0.5 rounded border border-emerald-300 hover:bg-emerald-50 cursor-pointer"
-                                >
-                                  Autofill test OTP (123456)
-                                </button>
-                              </div>
-                              <div className="relative">
-                                <input
-                                  type="text"
-                                  inputMode="numeric"
-                                  maxLength={6}
-                                  value={commMobileOtp}
-                                  onChange={(e) => setCommMobileOtp(e.target.value.replace(/[^0-9]/g, '').slice(0, 6))}
-                                  placeholder="Enter 123456"
-                                  className="w-full px-3 py-1.5 rounded-lg border border-amber-300 bg-white font-mono text-xs tracking-wider"
-                                />
-                              </div>
-                              <div className="flex gap-2">
-                                <button
-                                  type="button"
-                                  onClick={handleVerifyCommMobileOtp}
-                                  disabled={commMobileBusy || commMobileOtp.length !== 6}
-                                  className="px-3 py-1.5 bg-forest-green text-white rounded-lg text-xs font-bold disabled:opacity-50 cursor-pointer"
-                                >
-                                  {commMobileBusy ? 'Verifying…' : 'Verify Mobile OTP'}
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() => setCommMobileStep('input')}
-                                  className="px-2 py-1.5 border border-stone-300 text-xs rounded-lg cursor-pointer"
-                                >
-                                  Change
-                                </button>
-                              </div>
-                            </div>
-                          ) : (
-                            <div className="flex gap-2">
-                              <input
-                                type="tel"
-                                maxLength={10}
-                                value={commMobile}
-                                onChange={(e) => setCommMobile(e.target.value.replace(/[^0-9]/g, '').slice(0, 10))}
-                                placeholder="10-digit mobile number"
-                                className="flex-1 px-3 py-1.5 rounded-lg border border-amber-300 bg-white text-xs font-mono"
-                              />
-                              <button
-                                type="button"
-                                onClick={handleRequestCommMobileOtp}
-                                disabled={commMobileBusy || commMobile.length !== 10}
-                                className="px-3 py-1.5 bg-forest-green text-white rounded-lg text-xs font-bold disabled:opacity-50 cursor-pointer"
-                              >
-                                {commMobileBusy ? 'Sending…' : 'Send Mobile OTP'}
-                              </button>
-                            </div>
-                          )}
-                          {commMobileMsg && (
-                            <p className="text-[10px] text-emerald-800 font-semibold">{commMobileMsg}</p>
-                          )}
-                        </div>
-                      )}
-                    </div>
-
                     <button
                       type="button"
                       onClick={requestAbhaOtp}
-                      disabled={abhaBusy || aadhaarNumber.length !== 12 || !!aadhaarError || !abhaConsent || (!sameMobile && commMobileStep !== 'verified')}
+                      disabled={abhaBusy || aadhaarNumber.length !== 12 || !!aadhaarError || !abhaConsent}
                       className="w-full py-2.5 rounded-xl bg-forest-green text-white text-[11px] font-bold hover:bg-forest-green/90 transition-all flex items-center justify-center gap-1.5 disabled:opacity-50 cursor-pointer"
                     >
                       <ShieldCheckIcon className="w-3.5 h-3.5" />

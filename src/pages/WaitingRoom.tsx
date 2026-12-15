@@ -16,10 +16,11 @@ export default function WaitingRoom() {
   const navigate = useNavigate()
   const { 
     queue, 
+    waitingBoard,
+    user,
     activeClinic, 
     soundEnabled, 
     toggleSound,
-    activeToken
   } = useData()
 
   // Real-time clock
@@ -43,27 +44,30 @@ export default function WaitingRoom() {
     return () => clearInterval(timer)
   }, [])
 
-  // Find actively called or in-progress token
-  const activeServingItem = queue.find(q => {
+  const isPatientRole = String(user?.role || '').toLowerCase() === 'patient'
+  const boardItems = isPatientRole ? waitingBoard : queue
+
+  // Find actively called or in-progress token (no fake token fallbacks)
+  const activeServingItem = boardItems.find(q => {
     const s = (q.status || '').toLowerCase()
     return s === 'called' || s === 'in-progress'
-  }) || queue[0]
+  }) || null
 
-  const servingToken = activeServingItem?.token || activeToken || 'A-013'
-  const servingRoom = activeServingItem?.room || 'Room 02'
-  const servingDoctor = activeServingItem?.doctorName || 'Dr. Elena Cooper'
+  const servingToken = activeServingItem?.token || '—'
+  const servingRoom = activeServingItem?.room || 'OPD'
+  const servingDoctor = activeServingItem?.doctorName || 'Care Team'
 
   // Find upcoming waiting tokens
-  const waitingTokens = queue.filter(q => {
+  const waitingTokens = boardItems.filter(q => {
     const s = (q.status || '').toLowerCase()
-    return s === 'waiting' || s === 'ready'
+    return s === 'waiting'
   })
-  const tokenNext1 = waitingTokens[0] || { token: 'A-014', room: 'Room 02', reason: 'You are next' }
-  const tokenNext2 = waitingTokens[1] || { token: 'A-015', room: 'Room 02', reason: 'Please stay nearby' }
-  const tokenNext3 = waitingTokens[2] || { token: 'B-008', room: 'Room 03', reason: 'Clinic starts 10:00' }
+  const tokenNext1 = waitingTokens[0] || null
+  const tokenNext2 = waitingTokens[1] || null
+  const tokenNext3 = waitingTokens[2] || null
 
   const handlePlayAnnouncement = () => {
-    if (!soundEnabled) return
+    if (!soundEnabled || !activeServingItem) return
     setIsAnnouncing(true)
     announcePatientCalling({
       token: servingToken,
@@ -204,44 +208,19 @@ export default function WaitingRoom() {
             </h3>
 
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 mb-3">
-              {/* Card 1 */}
-              <div className="p-4 rounded-xl bg-[#FAFBF9] border border-pale-sage/90 flex flex-col justify-between">
-                <span className="text-[11px] text-text-secondary font-medium">
-                  {tokenNext1.room || 'Room 02'}
-                </span>
-                <div className="text-3xl font-serif font-bold text-forest-green my-2">
-                  {tokenNext1.token || 'A-014'}
+              {[tokenNext1, tokenNext2, tokenNext3].map((tok, i) => (
+                <div key={i} className="p-4 rounded-xl bg-[#FAFBF9] border border-pale-sage/90 flex flex-col justify-between">
+                  <span className="text-[11px] text-text-secondary font-medium">
+                    {tok ? (tok.room || 'OPD') : 'Standby'}
+                  </span>
+                  <div className="text-3xl font-serif font-bold text-forest-green my-2">
+                    {tok ? tok.token : '—'}
+                  </div>
+                  <span className={`text-xs ${tok && i === 0 ? 'font-semibold text-emerald-800' : 'text-stone-600'}`}>
+                    {tok ? (i === 0 ? 'You are next' : 'Please stay nearby') : 'No token queued'}
+                  </span>
                 </div>
-                <span className="text-xs font-semibold text-emerald-800">
-                  You are next
-                </span>
-              </div>
-
-              {/* Card 2 */}
-              <div className="p-4 rounded-xl bg-[#FAFBF9] border border-pale-sage/90 flex flex-col justify-between">
-                <span className="text-[11px] text-text-secondary font-medium">
-                  {tokenNext2.room || 'Room 02'}
-                </span>
-                <div className="text-3xl font-serif font-bold text-forest-green my-2">
-                  {tokenNext2.token || 'A-015'}
-                </div>
-                <span className="text-xs text-stone-600">
-                  Please stay nearby
-                </span>
-              </div>
-
-              {/* Card 3 */}
-              <div className="p-4 rounded-xl bg-[#FAFBF9] border border-pale-sage/90 flex flex-col justify-between">
-                <span className="text-[11px] text-text-secondary font-medium">
-                  {tokenNext3.room || 'Room 03'}
-                </span>
-                <div className="text-3xl font-serif font-bold text-forest-green my-2">
-                  {tokenNext3.token || 'B-008'}
-                </div>
-                <span className="text-xs text-stone-600">
-                  Clinic starts 10:00
-                </span>
-              </div>
+              ))}
             </div>
 
             <p className="text-[11px] text-text-secondary">

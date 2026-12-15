@@ -9,23 +9,83 @@ export type GameSoundName =
   | 'match'
   | 'snap'
   | 'start'
+  | 'tieHorn'
 
 let audioContext: AudioContext | null = null
 
 function getAudioContext(): AudioContext | null {
-  if (typeof window === 'undefined') return null
-  const AudioCtor =
-    window.AudioContext ||
-    (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext
-  if (!AudioCtor) return null
+  try {
+    if (typeof window === 'undefined') return null
+    const AudioCtor =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext
+    if (!AudioCtor) return null
 
-  if (!audioContext) {
-    audioContext = new AudioCtor()
+    if (!audioContext || audioContext.state === 'closed') {
+      audioContext = new AudioCtor()
+    }
+    if (audioContext.state === 'suspended' && typeof audioContext.resume === 'function') {
+      void Promise.resolve(audioContext.resume()).catch(() => {})
+    }
+    return audioContext
+  } catch {
+    return null
   }
-  if (audioContext.state === 'suspended') {
-    void audioContext.resume()
-  }
-  return audioContext
+}
+
+function playHornNote(
+  ctx: AudioContext,
+  destination: AudioNode,
+  startFreq: number,
+  endFreq: number,
+  startOffset: number,
+  duration: number,
+  peak: number,
+  type: OscillatorType = 'sawtooth'
+) {
+  const osc = ctx.createOscillator()
+  const gain = ctx.createGain()
+  const start = ctx.currentTime + startOffset
+  const end = start + duration
+
+  osc.type = type
+  osc.frequency.setValueAtTime(startFreq, start)
+  osc.frequency.exponentialRampToValueAtTime(Math.max(endFreq, 40), end)
+
+  gain.gain.setValueAtTime(0.0001, start)
+  gain.gain.exponentialRampToValueAtTime(Math.max(peak, 0.0002), start + 0.015)
+  gain.gain.setValueAtTime(Math.max(peak * 0.85, 0.0002), start + duration * 0.72)
+  gain.gain.exponentialRampToValueAtTime(0.0001, end)
+
+  osc.connect(gain)
+  gain.connect(destination)
+  osc.start(start)
+  osc.stop(end + 0.03)
+}
+
+function playFunnyTieHorn(ctx: AudioContext, master: number) {
+  const hornOutput: AudioNode =
+    typeof ctx.createBiquadFilter === 'function'
+      ? (() => {
+          const filter = ctx.createBiquadFilter()
+          filter.type = 'lowpass'
+          filter.frequency.setValueAtTime(2200, ctx.currentTime)
+          filter.frequency.exponentialRampToValueAtTime(950, ctx.currentTime + 0.85)
+          filter.Q.setValueAtTime(2.6, ctx.currentTime)
+          filter.connect(ctx.destination)
+          return filter
+        })()
+      : ctx.destination
+
+  // Classic short cartoon losing horn ("wah-wah-waaaah") audible on both mobile & desktop speakers
+  playHornNote(ctx, hornOutput, 392.0, 369.99, 0, 0.16, master * 0.95, 'sawtooth')
+  playHornNote(ctx, hornOutput, 392.0, 369.99, 0, 0.16, master * 0.65, 'triangle')
+
+  playHornNote(ctx, hornOutput, 349.23, 329.63, 0.18, 0.16, master * 0.95, 'sawtooth')
+  playHornNote(ctx, hornOutput, 349.23, 329.63, 0.18, 0.16, master * 0.65, 'triangle')
+
+  playHornNote(ctx, hornOutput, 311.13, 196.0, 0.36, 0.48, master * 1.05, 'sawtooth')
+  playHornNote(ctx, hornOutput, 311.13, 196.0, 0.36, 0.48, master * 0.7, 'triangle')
 }
 
 function playTone(
@@ -62,13 +122,14 @@ export function playGameSound(
   enabled: boolean,
   volume: number
 ) {
-  if (!enabled || volume <= 0) return
-  const ctx = getAudioContext()
-  if (!ctx) return
+  try {
+    if (!enabled || volume <= 0) return
+    const ctx = getAudioContext()
+    if (!ctx) return
 
-  const master = Math.min(1, Math.max(0, volume)) * 0.32
+    const master = Math.min(1, Math.max(0, volume)) * 0.32
 
-  switch (sound) {
+    switch (sound) {
     case 'points':
       playTone(ctx, 523.25, 0, 0.22, master * 0.8, 'triangle')
       playTone(ctx, 659.25, 0.055, 0.24, master * 0.75, 'triangle')
@@ -85,12 +146,14 @@ export function playGameSound(
       break
 
     case 'achievement':
-      playTone(ctx, 392, 0, 0.35, master * 0.7, 'triangle')
-      playTone(ctx, 493.88, 0.09, 0.35, master * 0.7, 'triangle')
-      playTone(ctx, 587.33, 0.18, 0.4, master * 0.75, 'triangle')
-      playTone(ctx, 783.99, 0.28, 0.65, master * 0.8, 'sine')
-      playTone(ctx, 1174.66, 0.34, 0.55, master * 0.35, 'sine')
-      playTone(ctx, 1567.98, 0.42, 0.45, master * 0.22, 'sine')
+      // Playful bubbly blooper pop + excited celebratory badge fanfare
+      playHornNote(ctx, ctx.destination, 320, 680, 0, 0.09, master * 0.85, 'sine')
+      playHornNote(ctx, ctx.destination, 460, 920, 0.08, 0.09, master * 0.85, 'sine')
+      playTone(ctx, 587.33, 0.16, 0.28, master * 0.8, 'triangle')
+      playTone(ctx, 783.99, 0.24, 0.34, master * 0.85, 'triangle')
+      playTone(ctx, 1046.5, 0.32, 0.55, master * 0.9, 'sine')
+      playTone(ctx, 1318.51, 0.4, 0.5, master * 0.5, 'sine')
+      playTone(ctx, 1567.98, 0.48, 0.45, master * 0.35, 'sine')
       break
 
     case 'flip':
@@ -129,7 +192,14 @@ export function playGameSound(
       playTone(ctx, 880, 0, 0.06, master * 0.3, 'triangle')
       break
 
+    case 'tieHorn':
+      playFunnyTieHorn(ctx, master)
+      break
+
     default:
       break
+  }
+  } catch {
+    // Graceful fallback: never allow browser audio restrictions or failures to disrupt gameplay
   }
 }

@@ -1,14 +1,22 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { 
-  getFemaleSpeechVoice, 
-  formatSpokenToken, 
-  formatTokenForHindi, 
+import {
+  getFemaleSpeechVoice,
+  formatSpokenToken,
+  formatTokenForHindi,
   formatTokenForMarathi,
   formatTokenForBengali,
   formatRoomForHindi,
   formatRoomForMarathi,
   formatRoomForBengali,
-  announcePatientCalling
+  announcePatientCalling,
+  transliterateBengaliForFallbackVoice,
+  expandWordForSpeech,
+  detectChunkScriptLanguage,
+  buildWordAlignedChunks,
+  resolveWordIndexAtCharOffset,
+  adaptChunkForVoice,
+  sliceChunkFromWordIndex,
+  estimateWordDurationMs,
 } from '../src/utils/speechAnnouncer';
 
 describe('Voice Quality and Selection Suite', () => {
@@ -214,6 +222,128 @@ describe('Voice Quality and Selection Suite', () => {
     });
 
     expect(res.text).toBe('টোকেন নম্বর শূন্য শূন্য এক, দয়া করে দুই নম্বর কক্ষে আসুন।');
+  });
+
+  it('selects proper natural female voices across Tamil, Telugu, Gujarati, Kannada, Malayalam, Urdu, and global languages', () => {
+    const extendedVoices: any[] = [
+      ...mockVoices,
+      { name: 'Microsoft Pallavi Online (Natural) - Tamil (India)', lang: 'ta-IN', voiceURI: 'Pallavi' },
+      { name: 'Microsoft Valluvar Desktop - Tamil (India)', lang: 'ta-IN', voiceURI: 'Valluvar' },
+      { name: 'Microsoft Shruti Online (Natural) - Telugu (India)', lang: 'te-IN', voiceURI: 'Shruti' },
+      { name: 'Microsoft Mohan Desktop - Telugu (India)', lang: 'te-IN', voiceURI: 'Mohan' },
+      { name: 'Microsoft Dhwani Online (Natural) - Gujarati (India)', lang: 'gu-IN', voiceURI: 'Dhwani' },
+      { name: 'Microsoft Sapna Online (Natural) - Kannada (India)', lang: 'kn-IN', voiceURI: 'Sapna' },
+      { name: 'Microsoft Sobhana Online (Natural) - Malayalam (India)', lang: 'ml-IN', voiceURI: 'Sobhana' },
+      { name: 'Microsoft Gul Online (Natural) - Urdu (India)', lang: 'ur-IN', voiceURI: 'Gul' },
+      { name: 'Microsoft Elena Online (Natural) - Spanish (Spain)', lang: 'es-ES', voiceURI: 'Elena' },
+      { name: 'Google français Femme', lang: 'fr-FR', voiceURI: 'Google fr Female' },
+    ];
+    (window.speechSynthesis.getVoices as any).mockReturnValue(extendedVoices);
+
+    expect(getFemaleSpeechVoice('ta')?.name).toContain('Pallavi');
+    expect(getFemaleSpeechVoice('te')?.name).toContain('Shruti');
+    expect(getFemaleSpeechVoice('gu')?.name).toContain('Dhwani');
+    expect(getFemaleSpeechVoice('kn')?.name).toContain('Sapna');
+    expect(getFemaleSpeechVoice('ml')?.name).toContain('Sobhana');
+    expect(getFemaleSpeechVoice('ur')?.name).toContain('Gul');
+    expect(getFemaleSpeechVoice('es')?.name).toContain('Elena');
+    expect(getFemaleSpeechVoice('fr')?.lang).toBe('fr-FR');
+  });
+
+  it('normalizes clinical terms and preserves exact 1-to-1 word alignment for word-by-word highlighting', () => {
+    expect(expandWordForSpeech('78%', 'en')).toBe('78 percent');
+    expect(expandWordForSpeech('mmHg.', 'en')).toBe('millimeters of mercury.');
+    expect(expandWordForSpeech('<130/80', 'en')).toBe('under 130 over 80');
+    expect(expandWordForSpeech('52%', 'hi')).toBe('52 प्रतिशत');
+
+    const displayText = 'Target <130/80 mmHg achieved in 78% of patients.';
+    const chunks = buildWordAlignedChunks(displayText, 'en', 12);
+    expect(chunks.length).toBeGreaterThanOrEqual(1);
+    const firstChunk = chunks[0];
+    expect(firstChunk.spokenText).toContain('under 130 over 80 millimeters of mercury');
+    expect(firstChunk.spokenText).toContain('78 percent');
+
+    const mmhgMap = firstChunk.wordMappings.find((m) => m.displayText === 'mmHg');
+    expect(mmhgMap).toBeDefined();
+    const resolvedIdx = resolveWordIndexAtCharOffset(firstChunk, mmhgMap!.spokenStart);
+    expect(resolvedIdx).toBe(mmhgMap!.displayWordIndex);
+  });
+
+  it('switches script language to English when an untranslated Latin medical chunk appears under an Indic preference', () => {
+    expect(detectChunkScriptLanguage('சர்க்கரை நோய் கட்டுப்பாடு.', 'ta')).toBe('ta');
+    expect(detectChunkScriptLanguage('Randomized multicenter clinical trial outcomes.', 'ta')).toBe('en');
+  });
+
+  it('speaks the full Bengali call announcement (not just patient name) even when system lacks a native bn-* voice', async () => {
+    const bnSentence = 'টোকেন নম্বর জি এম শূন্য শূন্য তিন, Yukta Ravindra Thakur, দয়া করে দুই নম্বর কক্ষে আসুন।';
+    expect(transliterateBengaliForFallbackVoice(bnSentence, 'hi-IN')).toBe(
+      'टोकेन नॉम्बोर जी एम शुन्यो शुन्यो तीन, Yukta Ravindra Thakur, दोया कोरे दुई नॉम्बोर कोक्खे आशुन।'
+    );
+    expect(transliterateBengaliForFallbackVoice(bnSentence, 'en-IN')).toBe(
+      'Token nombor G M shunno shunno teen, Yukta Ravindra Thakur, doya kore dui nombor kokkhe ashun.'
+    );
+
+    const spokenUtterances: any[] = [];
+    class MockUtterance {
+      text: string;
+      lang = '';
+      voice: any = null;
+      rate = 1;
+      pitch = 1;
+      volume = 1;
+      onend: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      constructor(t: string) {
+        this.text = t;
+      }
+    }
+    vi.stubGlobal('SpeechSynthesisUtterance', MockUtterance);
+
+    const englishOnlyVoices = mockVoices.filter((v) => v.lang.startsWith('en'));
+    vi.stubGlobal('speechSynthesis', {
+      getVoices: vi.fn().mockReturnValue(englishOnlyVoices),
+      speak: vi.fn((u: any) => {
+        spokenUtterances.push(u);
+        u.onend?.();
+      }),
+      cancel: vi.fn(),
+      paused: false,
+      speaking: false,
+    });
+
+    const res = await announcePatientCalling({
+      token: 'GM-003',
+      patientName: 'Yukta Ravindra Thakur',
+      room: 'Room 02',
+      language: 'bn',
+    });
+
+    // Display text stays authentic Bengali while spoken utterance converts cleanly so English/Hindi voice speaks the whole sentence
+    expect(res.text).toBe(bnSentence);
+    expect(spokenUtterances.length).toBe(1);
+    expect(spokenUtterances[0].text).toContain('Token nombor G M shunno shunno teen');
+    expect(spokenUtterances[0].text).toContain('Yukta Ravindra Thakur');
+    expect(spokenUtterances[0].text).toContain('doya kore dui nombor kokkhe ashun');
+  });
+
+  it('adapts Bengali chunks for Hindi fallback voice with exact 1-to-1 word mappings and realistic word duration estimates', () => {
+    const chunks = buildWordAlignedChunks('রোগীদের জন্য গুরুত্বপূর্ণ ফলাফল।', 'bn', 14);
+    expect(chunks.length).toBe(1);
+    const adapted = adaptChunkForVoice(chunks[0], 'hi-IN');
+    expect(adapted.wordMappings.length).toBe(chunks[0].wordMappings.length);
+    expect(adapted.spokenText).not.toMatch(/[\u0980-\u09FF]/);
+    expect(resolveWordIndexAtCharOffset(adapted, adapted.wordMappings[2].spokenStart)).toBe(
+      adapted.wordMappings[2].displayWordIndex
+    );
+
+    const sliced = sliceChunkFromWordIndex(chunks[0], 2);
+    expect(sliced.wordMappings[0].displayWordIndex).toBe(2);
+    expect(estimateWordDurationMs('millimeters of mercury', 'mmHg', 1, 'word')).toBeGreaterThan(
+      estimateWordDurationMs('in', 'in', 1, 'word')
+    );
+    expect(estimateWordDurationMs('500', '500', 1, 'word')).toBeGreaterThan(
+      estimateWordDurationMs('and', 'and', 1, 'word')
+    );
   });
 });
 

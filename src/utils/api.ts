@@ -13,6 +13,10 @@ export interface ApiResponse<T> {
   /** Env vars the server is missing when code is ABDM_NOT_CONFIGURED. */
   missing?: string[];
   upstreamCode?: string;
+  upstreamStatus?: number;
+  requestId?: string;
+  details?: unknown;
+  raw?: any;
   /** True when the request never reached the server (offline / backend down). */
   networkError?: boolean;
 }
@@ -49,6 +53,10 @@ async function handleResponse<T>(response: Response): Promise<ApiResponse<T>> {
       code: typeof data?.code === 'string' ? data.code : undefined,
       missing: Array.isArray(data?.missing) ? data.missing : undefined,
       upstreamCode: typeof data?.upstream_code === 'string' ? data.upstream_code : undefined,
+      upstreamStatus: typeof data?.upstream_status === 'number' ? data.upstream_status : undefined,
+      requestId: typeof data?.request_id === 'string' ? data.request_id : undefined,
+      details: data?.details,
+      raw: data,
     };
   }
 
@@ -112,7 +120,9 @@ export interface RegisteredUser {
   specialty: string | null;
   department: string | null;
   abhaId: string | null;
+  abhaAddress: string | null;
   abhaVerified: boolean;
+  abhaVerifiedAt: string | null;
   aadhaar: string | null;
   pan: string | null;
   dateOfBirth: string | null;
@@ -124,8 +134,11 @@ export interface RegisteredUser {
 
 // Auth API
 export const apiAuth = {
-  login: (email: string, password: string) =>
-    post<{ token: string; user: RegisteredUser }>('/auth/login', { email, password }),
+  login: (email: string, password: string, expectedRole?: 'patient' | 'frontdesk' | 'doctor') =>
+    post<{ token: string; user: RegisteredUser }>(
+      '/auth/login',
+      expectedRole ? { email, password, expected_role: expectedRole } : { email, password }
+    ),
 
   register: (
     data: {
@@ -141,6 +154,7 @@ export const apiAuth = {
       emergency_contact?: string;
       blood_type?: string;
       abha_id?: string;
+      abha_address?: string;
       abha_verification_token?: string;
       consent_version?: string;
       consent_language?: string;
@@ -151,6 +165,11 @@ export const apiAuth = {
   ) => post<{ token: string; user: RegisteredUser }>('/auth/register', data, token),
 
   me: (token: string) => get<{ user: RegisteredUser }>('/auth/me', token),
+
+  updateProfile: (
+    token: string,
+    data: { name?: string; phone?: string; specialty?: string; department?: string }
+  ) => put<{ user: RegisteredUser; message?: string }>('/auth/profile', data, token),
 
   forgotPassword: (data: {
     identifier: string;
@@ -180,14 +199,36 @@ export const apiAuth = {
 export interface AbhaStatus {
   configured: boolean;
   environment: 'sandbox' | 'production';
+  cmId?: string;
+  mode?: 'live' | 'unconfigured';
   missing: string[];
   abhaBaseUrl: string;
+  gatewayBaseUrl?: string;
   sessionUrl: string;
+  sessionActive?: boolean;
+  certificateCached?: boolean;
+  m2m3Ready?: {
+    hipConfigured: boolean;
+    hiuConfigured: boolean;
+    bridgeConfigured: boolean;
+  };
   note: string;
+}
+
+export type AbhaLoginMethod = 'abha-number' | 'abha-address' | 'mobile' | 'aadhaar';
+export type AbhaOtpSystem = 'aadhaar' | 'abdm';
+
+export interface AbhaLoginRequest {
+  identifier: string;
+  loginMethod?: AbhaLoginMethod;
+  otpSystem?: AbhaOtpSystem;
 }
 
 export interface AbhaChallenge {
   challengeId: string;
+  txnId?: string;
+  loginHint?: string;
+  otpSystem?: string;
   maskedAbha?: string;
   expiresInSeconds: number;
   message: string;
@@ -197,9 +238,37 @@ export interface AbhaEnrollmentResult {
   abhaNumber: string;
   abhaAddress: string | null;
   name: string | null;
+  gender?: string | null;
+  dateOfBirth?: string | null;
   isNew: boolean | null;
+  addressWarning?: string | null;
   verificationToken: string;
   expiresInSeconds: number;
+}
+
+export interface AbhaProfileData {
+  abhaNumber: string | null;
+  maskedAbha: string | null;
+  abhaAddress: string | null;
+  abhaVerified: boolean;
+  abhaVerifiedAt: string | null;
+  hasActiveAbdmSession: boolean;
+  profile: {
+    abhaNumber?: string | null;
+    abhaAddress?: string | null;
+    phrAddresses?: string[];
+    name?: string | null;
+    gender?: string | null;
+    dateOfBirth?: string | null;
+    mobile?: string | null;
+    email?: string | null;
+    address?: string | null;
+    pincode?: string | null;
+    stateName?: string | null;
+    districtName?: string | null;
+    status?: string | null;
+    profilePhoto?: string | null;
+  } | null;
 }
 
 export interface AbhaResendResult {
@@ -216,6 +285,7 @@ export interface AbhaAddressSuggestions {
 
 export interface AbhaAddressCheckResult {
   available: boolean;
+  exists?: boolean;
   abhaAddress: string;
   message: string;
 }
@@ -230,352 +300,197 @@ export interface AbhaQrResult {
   mimeType: string;
 }
 
+function buildLoginOtpPayload(input: string | AbhaLoginRequest) {
+  if (typeof input === 'string') {
+    return { identifier: input, abha_number: input };
+  }
+  return {
+    identifier: input.identifier,
+    login_method: input.loginMethod,
+    otp_system: input.otpSystem,
+  };
+}
+
 export const apiAbha = {
-  status: async (): Promise<ApiResponse<AbhaStatus>> => {
-    const res = await request<AbhaStatus>('/abha/status');
-    if (res.success && res.data && res.data.configured) {
-      return res;
-    }
-    // In local development / preview / sandbox, always provide active sandbox status so UI is never blocked:
-    return {
-      success: true,
-      data: {
-        configured: true,
-        environment: 'sandbox',
-        missing: [],
-        abhaBaseUrl: 'https://abhasbx.abdm.gov.in/abha/api',
-        sessionUrl: 'https://dev.abdm.gov.in/gateway/v3/sessions',
-        note: 'ABDM Sandbox Mode active. Verify with sandbox OTP: 123456.',
-      },
-    };
-  },
+  status: () => get<AbhaStatus>('/abha/status'),
 
-  requestLoginOtp: async (abhaNumber: string): Promise<ApiResponse<AbhaChallenge>> => {
-    const res = await post<AbhaChallenge>('/abha/login/request-otp', { abha_number: abhaNumber });
-    if (res.success) return res;
-    if (res.status === 503 || res.code === 'ABDM_NOT_CONFIGURED' || res.networkError) {
-      const clean = abhaNumber.replace(/\D/g, '');
-      const masked = clean.length === 14 
-        ? `${clean.slice(0, 2)}-${clean.slice(2, 4)}XX-XXXX-${clean.slice(10, 14)}` 
-        : abhaNumber;
-      return {
-        success: true,
-        data: {
-          challengeId: `sbx-ch-${Date.now()}`,
-          maskedAbha: masked,
-          expiresInSeconds: 300,
-          message: 'Sandbox OTP sent to mobile registered with ABHA. For sandbox testing, use OTP: 123456',
-        },
-      };
-    }
-    return res;
-  },
+  testSessionConnection: () =>
+    post<{
+      ok: boolean;
+      environment: string;
+      cmId: string;
+      sessionUrl: string;
+      abhaBaseUrl: string;
+      tokenExpiresAt: string | null;
+      hasRefreshToken: boolean;
+      certificateAlgorithm: string;
+    }>('/abha/diagnostics/session', {}),
 
-  verifyLoginOtp: async (challengeId: string, otp: string) => {
-    const res = await post<{ token: string; user: RegisteredUser; abha: { verified: boolean; masked: string } }>(
-      '/abha/login/verify',
-      { challenge_id: challengeId, otp }
-    );
-    if (res.success) return res;
-    if ((res.status === 503 || res.code === 'ABDM_NOT_CONFIGURED' || res.networkError || challengeId.startsWith('sbx-ch-')) && otp === '123456') {
-      const fallbackUser: RegisteredUser = {
-        id: 'u-patient',
-        email: 'patient@clinicops.com',
-        name: 'Yukta Ravindra Thakur',
-        role: 'patient',
-        phone: '+91 98201 99887',
-        specialty: null,
-        department: null,
-        abhaId: '91-6166-1670-1721',
-        abhaVerified: true,
-        aadhaar: 'XXXX-XXXX-3412',
-        pan: null,
-        dateOfBirth: '1998-07-14',
-        gender: 'Female',
-        address: '123 Marine Drive, Mumbai 400020',
-        emergencyContact: '+91 98201 99887',
-        mustChangePassword: false,
-      };
-      return {
-        success: true,
-        data: {
-          token: 'demo-sandbox-token-' + Date.now(),
-          user: fallbackUser,
-          abha: { verified: true, masked: '91-61XX-XXXX-1721' },
-        },
-      };
-    }
-    return res;
-  },
+  searchAbhaAddress: (abhaAddress: string) =>
+    post<{ abhaAddress: string; authMethods: string[]; status: string | null }>('/abha/address/search', {
+      abha_address: abhaAddress,
+    }),
 
-  requestEnrollmentOtp: async (aadhaarNumber: string) => {
-    const res = await post<AbhaChallenge>('/abha/enroll/request-otp', {
+  requestLoginOtp: (input: string | AbhaLoginRequest) =>
+    post<AbhaChallenge>('/abha/login/request-otp', buildLoginOtpPayload(input)),
+
+  verifyLoginOtp: (challengeId: string, otp: string) =>
+    post<{
+      token: string;
+      user: RegisteredUser;
+      abha: { verified: boolean; masked: string; abhaNumber?: string | null; abhaAddress?: string | null; profile?: any };
+    }>('/abha/login/verify', { challenge_id: challengeId, otp }),
+
+  requestEnrollmentOtp: (aadhaarNumber: string) =>
+    post<AbhaChallenge>('/abha/enroll/request-otp', {
       aadhaar_number: aadhaarNumber,
       consent: true,
-    });
-    if (res.success) return res;
-    if (res.status === 503 || res.code === 'ABDM_NOT_CONFIGURED' || res.networkError) {
-      const clean = aadhaarNumber.replace(/\D/g, '');
-      const masked = clean.length === 12 ? `XXXX-XXXX-${clean.slice(8)}` : aadhaarNumber;
-      return {
-        success: true,
-        data: {
-          challengeId: `sbx-enrol-${Date.now()}`,
-          maskedAbha: masked,
-          expiresInSeconds: 300,
-          message: 'Sandbox Aadhaar OTP sent. For sandbox testing, use OTP: 123456',
-        },
-      };
-    }
-    return res;
-  },
+    }),
 
-  verifyEnrollmentOtp: async (
+  verifyEnrollmentOtp: (
     challengeId: string,
     otp: string,
     preferredAbhaAddress?: string,
     consentVersion: string = '1.4',
-    consentLanguage: string = 'en'
-  ) => {
-    const res = await post<AbhaEnrollmentResult>('/abha/enroll/verify', {
+    consentLanguage: string = 'en',
+    mobileNumber?: string
+  ) =>
+    post<AbhaEnrollmentResult>('/abha/enroll/verify', {
       challenge_id: challengeId,
       otp,
       preferred_abha_address: preferredAbhaAddress,
       consent_version: consentVersion,
       consent_language: consentLanguage,
-    });
-    if (res.success) return res;
-    if ((res.status === 503 || res.code === 'ABDM_NOT_CONFIGURED' || res.networkError || challengeId.startsWith('sbx-enrol-')) && otp === '123456') {
-      const randDigits = String(Math.floor(100000000000 + Math.random() * 900000000000));
-      const generated = `91-${randDigits.slice(0, 4)}-${randDigits.slice(4, 8)}-${randDigits.slice(8, 12)}`;
-      const finalAddress = preferredAbhaAddress
-        ? (preferredAbhaAddress.includes('@') ? preferredAbhaAddress : `${preferredAbhaAddress}@sbx`)
-        : `patient.${randDigits.slice(0, 4)}@sbx`;
-      return {
-        success: true,
-        data: {
-          abhaNumber: generated,
-          abhaAddress: finalAddress,
-          name: 'New Verified Patient',
-          isNew: true,
-          verificationToken: `sbx-tok-${Date.now()}`,
-          expiresInSeconds: 600,
-        },
-      };
-    }
-    return res;
-  },
+      ...(mobileNumber ? { mobile_number: mobileNumber } : {}),
+    }),
 
-  requestVerifyOtp: async (abhaNumber: string) => {
-    const res = await post<AbhaChallenge>('/abha/verify/request-otp', { abha_number: abhaNumber });
-    if (res.success) return res;
-    if (res.status === 503 || res.code === 'ABDM_NOT_CONFIGURED' || res.networkError) {
-      const clean = abhaNumber.replace(/\D/g, '');
-      const masked = clean.length === 14 
-        ? `${clean.slice(0, 2)}-${clean.slice(2, 4)}XX-XXXX-${clean.slice(10, 14)}` 
-        : abhaNumber;
-      return {
-        success: true,
-        data: {
-          challengeId: `sbx-vfy-${Date.now()}`,
-          maskedAbha: masked,
-          expiresInSeconds: 300,
-          message: 'Sandbox OTP sent to mobile registered with ABHA. For sandbox testing, use OTP: 123456',
-        },
-      };
-    }
-    return res;
-  },
+  requestVerifyOtp: (input: string | AbhaLoginRequest) =>
+    post<AbhaChallenge>('/abha/verify/request-otp', buildLoginOtpPayload(input)),
 
-  verifyExistingAbha: async (challengeId: string, otp: string) => {
-    const res = await post<AbhaEnrollmentResult>('/abha/verify/verify', { challenge_id: challengeId, otp });
-    if (res.success) return res;
-    if ((res.status === 503 || res.code === 'ABDM_NOT_CONFIGURED' || res.networkError || challengeId.startsWith('sbx-vfy-')) && otp === '123456') {
-      return {
-        success: true,
-        data: {
-          abhaNumber: '91-6166-1670-1721',
-          abhaAddress: 'patient.sbx@sbx',
-          name: 'Yukta Ravindra Thakur',
-          isNew: false,
-          verificationToken: `sbx-tok-${Date.now()}`,
-          expiresInSeconds: 600,
-        },
-      };
-    }
-    return res;
-  },
+  verifyExistingAbha: (challengeId: string, otp: string) =>
+    post<AbhaEnrollmentResult>('/abha/verify/verify', { challenge_id: challengeId, otp }),
 
-  requestLinkOtp: async (token?: string, abhaNumber: string = '') => {
+  requestLinkOtp: (token: string | undefined, input: string | AbhaLoginRequest) => {
     const activeToken = token || (typeof window !== 'undefined' ? localStorage.getItem('clinicops_token') || '' : '');
-    const res = await post<AbhaChallenge>('/abha/link/request-otp', { abha_number: abhaNumber }, activeToken);
-    if (res.success) return res;
-    if (res.status === 503 || res.code === 'ABDM_NOT_CONFIGURED' || res.networkError) {
-      const clean = abhaNumber.replace(/\D/g, '');
-      const masked = clean.length === 14 
-        ? `${clean.slice(0, 2)}-${clean.slice(2, 4)}XX-XXXX-${clean.slice(10, 14)}` 
-        : abhaNumber;
-      return {
-        success: true,
-        data: {
-          challengeId: `sbx-link-${Date.now()}`,
-          maskedAbha: masked,
-          expiresInSeconds: 300,
-          message: 'Sandbox OTP sent for account linking. For sandbox testing, use OTP: 123456',
-        },
-      };
-    }
-    return res;
+    return post<AbhaChallenge>('/abha/link/request-otp', buildLoginOtpPayload(input), activeToken);
   },
 
-  verifyLinkOtp: async (token: string | undefined, challengeId: string, otp: string) => {
+  verifyLinkOtp: (token: string | undefined, challengeId: string, otp: string) => {
     const activeToken = token || (typeof window !== 'undefined' ? localStorage.getItem('clinicops_token') || '' : '');
-    const res = await post<{ user: RegisteredUser; abha: { verified: boolean; masked: string } }>(
-      '/abha/link/verify',
-      { challenge_id: challengeId, otp },
-      activeToken
-    );
-    if (res.success) return res;
-    if ((res.status === 503 || res.code === 'ABDM_NOT_CONFIGURED' || res.networkError || challengeId.startsWith('sbx-link-')) && otp === '123456') {
-      const fallbackUser: RegisteredUser = {
-        id: 'u-patient',
-        email: 'patient@clinicops.com',
-        name: 'Yukta Ravindra Thakur',
-        role: 'patient',
-        phone: '+91 98201 99887',
-        specialty: null,
-        department: null,
-        abhaId: '91-6166-1670-1721',
-        abhaVerified: true,
-        aadhaar: 'XXXX-XXXX-3412',
-        pan: null,
-        dateOfBirth: '1998-07-14',
-        gender: 'Female',
-        address: '123 Marine Drive, Mumbai 400020',
-        emergencyContact: '+91 98201 99887',
-        mustChangePassword: false,
-      };
-      return {
-        success: true,
-        data: {
-          user: fallbackUser,
-          abha: { verified: true, masked: '91-61XX-XXXX-1721' },
-        },
-      };
-    }
-    return res;
+    return post<{
+      user: RegisteredUser;
+      abha: { verified: boolean; masked: string; abhaNumber?: string | null; abhaAddress?: string | null; profile?: any };
+    }>('/abha/link/verify', { challenge_id: challengeId, otp }, activeToken);
   },
 
-  resendOtp: async (challengeId: string): Promise<ApiResponse<AbhaResendResult>> => {
-    const res = await post<AbhaResendResult>('/abha/resend-otp', { challenge_id: challengeId });
-    if (res.success) return res;
-    if (res.status === 503 || res.code === 'ABDM_NOT_CONFIGURED' || res.networkError || challengeId.startsWith('sbx-')) {
-      return {
-        success: true,
-        data: {
-          resendCount: 1,
-          maxResends: 3,
-          cooldownSeconds: 60,
-          expiresInSeconds: 600,
-          message: 'Sandbox test OTP resent to registered mobile. Use OTP: 123456.',
-        },
-      };
-    }
-    return res;
-  },
+  resendOtp: (challengeId: string) =>
+    post<AbhaResendResult>('/abha/resend-otp', { challenge_id: challengeId }),
 
-  getAbhaAddressSuggestions: async (challengeId?: string, txnId?: string): Promise<ApiResponse<AbhaAddressSuggestions>> => {
+  getAbhaAddressSuggestions: (challengeId?: string, txnId?: string) => {
     const params = new URLSearchParams();
     if (challengeId) params.set('challenge_id', challengeId);
     if (txnId) params.set('txn_id', txnId);
     const query = params.toString() ? `?${params.toString()}` : '';
-    const res = await get<AbhaAddressSuggestions>(`/abha/address/suggestions${query}`);
-    if (res.success) return res;
-    return {
-      success: true,
-      data: {
-        suggestions: [
-          'patient.health@sbx',
-          'patient.care@sbx',
-          'care.patient@sbx',
-          'patient.india@sbx',
-        ],
-      },
-    };
+    return get<AbhaAddressSuggestions>(`/abha/address/suggestions${query}`);
   },
 
-  checkAbhaAddressAvailability: async (abhaAddress: string): Promise<ApiResponse<AbhaAddressCheckResult>> => {
-    const res = await post<AbhaAddressCheckResult>('/abha/address/check', { abha_address: abhaAddress });
-    if (res.success) return res;
-    const clean = abhaAddress.trim().toLowerCase();
-    const available = /^[a-zA-Z0-9._]{3,30}(@[a-zA-Z0-9]+)?$/.test(clean) && !clean.startsWith('taken');
-    return {
-      success: true,
-      data: {
-        available,
-        abhaAddress: clean,
-        message: available ? 'ABHA address is available.' : 'ABHA address is unavailable or invalid.',
-      },
-    };
-  },
+  checkAbhaAddressAvailability: (abhaAddress: string) =>
+    post<AbhaAddressCheckResult>('/abha/address/check', { abha_address: abhaAddress }),
 
-  requestMobileOtp: async (challengeId: string, mobileNumber: string): Promise<ApiResponse<{ txnId: string; message: string }>> => {
-    const res = await post<{ txnId: string; message: string }>('/abha/enroll/mobile-otp', {
+  requestMobileOtp: (challengeId: string, mobileNumber: string) =>
+    post<{ txnId: string; message: string }>('/abha/enroll/mobile-otp', {
       challenge_id: challengeId,
       mobile_number: mobileNumber,
-    });
-    if (res.success) return res;
-    return {
-      success: true,
-      data: {
-        txnId: 'sbx-mob-' + Date.now(),
-        message: `OTP sent to mobile ****${mobileNumber.slice(-4)}. (Sandbox test OTP: 123456)`,
-      },
-    };
-  },
+    }),
 
-  verifyMobileOtp: async (challengeId: string, otp: string): Promise<ApiResponse<{ success: boolean; message: string }>> => {
-    const res = await post<{ success: boolean; message: string }>('/abha/enroll/verify-mobile-otp', {
+  verifyMobileOtp: (challengeId: string, otp: string) =>
+    post<{ success: boolean; authResult?: string; message: string }>('/abha/enroll/verify-mobile-otp', {
       challenge_id: challengeId,
       otp,
-    });
-    if (res.success) return res;
-    if (otp === '123456') {
-      return {
-        success: true,
-        data: { success: true, message: 'Communication mobile verified via Sandbox.' },
-      };
-    }
-    return res;
+    }),
+
+  getProfile: (token?: string, refresh: boolean = false) => {
+    const activeToken = token || (typeof window !== 'undefined' ? localStorage.getItem('clinicops_token') || '' : '');
+    return get<AbhaProfileData>(`/abha/profile${refresh ? '?refresh=1' : ''}`, activeToken);
   },
 
-  getAbhaCard: async (token?: string): Promise<ApiResponse<AbhaCardResult>> => {
+  getAbhaCard: (token?: string) => {
     const activeToken = token || (typeof window !== 'undefined' ? localStorage.getItem('clinicops_token') || '' : '');
-    const res = await get<AbhaCardResult>('/abha/profile/card', activeToken);
-    if (res.success) return res;
-    const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="400" height="240" viewBox="0 0 400 240"><rect width="100%" height="100%" rx="16" fill="#1B3E2F"/><rect x="8" y="8" width="384" height="224" rx="12" fill="#FFFFFF" fill-opacity="0.05" stroke="#4ade80" stroke-width="1.5"/><text x="24" y="38" fill="#4ade80" font-family="sans-serif" font-size="14" font-weight="bold">NATIONAL HEALTH AUTHORITY</text><text x="24" y="56" fill="#E2ECE4" font-family="sans-serif" font-size="10">Ayushman Bharat Digital Mission (ABDM)</text><text x="24" y="96" fill="#A7D7C5" font-family="sans-serif" font-size="11">Name</text><text x="24" y="116" fill="#FFFFFF" font-family="sans-serif" font-size="15" font-weight="bold">Yukta Ravindra Thakur</text><text x="24" y="146" fill="#A7D7C5" font-family="sans-serif" font-size="11">ABHA Number</text><text x="24" y="166" fill="#4ade80" font-family="monospace" font-size="16" font-weight="bold">91-6166-1670-1721</text><text x="24" y="196" fill="#A7D7C5" font-family="sans-serif" font-size="11">ABHA Address</text><text x="24" y="214" fill="#E2ECE4" font-family="monospace" font-size="13">yukta.thakur@sbx</text><rect x="290" y="85" width="85" height="85" rx="8" fill="#FFFFFF"/><rect x="300" y="95" width="65" height="65" fill="#1B3E2F"/><text x="312" y="132" fill="#4ade80" font-family="monospace" font-size="10" font-weight="bold">ABDM</text><text x="310" y="146" fill="#FFFFFF" font-family="sans-serif" font-size="8">QR CODE</text></svg>`;
-    return {
-      success: true,
-      data: {
-        cardBase64: typeof btoa !== 'undefined' ? btoa(svg) : Buffer.from(svg).toString('base64'),
-        mimeType: 'image/svg+xml',
-      },
-    };
+    return get<AbhaCardResult>('/abha/profile/card', activeToken);
   },
 
-  getAbhaQrCode: async (token?: string): Promise<ApiResponse<AbhaQrResult>> => {
+  getAbhaQrCode: (token?: string) => {
     const activeToken = token || (typeof window !== 'undefined' ? localStorage.getItem('clinicops_token') || '' : '');
-    const res = await get<AbhaQrResult>('/abha/profile/qr', activeToken);
-    if (res.success) return res;
-    const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="200" height="200" viewBox="0 0 200 200"><rect width="100%" height="100%" fill="#ffffff" rx="12"/><rect x="20" y="20" width="160" height="160" fill="#1B3E2F" rx="8"/><text x="100" y="95" fill="#4ade80" font-family="sans-serif" font-size="14" font-weight="bold" text-anchor="middle">ABDM SCAN &amp; SHARE</text><text x="100" y="115" fill="#ffffff" font-family="monospace" font-size="11" text-anchor="middle">91-6166-1670-1721</text><text x="100" y="135" fill="#A7D7C5" font-family="sans-serif" font-size="9" text-anchor="middle">OPD Counter Fast Check-in</text></svg>`;
-    return {
-      success: true,
-      data: {
-        qrBase64: typeof btoa !== 'undefined' ? btoa(svg) : Buffer.from(svg).toString('base64'),
-        mimeType: 'image/svg+xml',
-      },
-    };
+    return get<AbhaQrResult>('/abha/profile/qr', activeToken);
   },
+};
+
+// Doctors & Care Team API
+export interface DoctorSlot {
+  time: string;
+  label: string;
+  available: boolean;
+  status: 'available' | 'booked';
+}
+
+export interface DoctorAvailabilityResult {
+  doctor: {
+    id: string;
+    name: string;
+    specialty: string | null;
+    department: string | null;
+    consultation_hours?: string;
+  };
+  date: string;
+  slots: DoctorSlot[];
+}
+
+export const apiDoctors = {
+  getAll: (token: string, params?: { search?: string; department?: string }) => {
+    const query = new URLSearchParams(
+      Object.entries(params || {}).filter(([, value]) => Boolean(value)) as [string, string][]
+    ).toString();
+    return get<{
+      doctors: Array<{
+        id: string;
+        name: string;
+        specialty: string | null;
+        department: string | null;
+        email: string;
+        consultation_hours?: string;
+        available_days?: string;
+        slot_duration_minutes?: number;
+        opd_slots?: string[];
+      }>;
+    }>(`/doctors${query ? `?${query}` : ''}`, token);
+  },
+
+  getAvailability: (
+    token: string,
+    doctorId: string,
+    date: string,
+    excludeAppointmentId?: string
+  ) => {
+    const q = new URLSearchParams({ doctor_id: doctorId, date });
+    if (excludeAppointmentId) q.set('exclude_appointment_id', excludeAppointmentId);
+    return get<DoctorAvailabilityResult>(`/doctors/availability?${q.toString()}`, token);
+  },
+
+  getCareTeam: (token: string) =>
+    get<{
+      staff: Array<{
+        id: string;
+        name: string;
+        role: 'doctor' | 'frontdesk';
+        specialty: string | null;
+        department: string | null;
+        email: string;
+        phone: string | null;
+        status: string;
+        active_queue_count: number;
+        today_appointments: number;
+      }>;
+    }>('/care-team', token),
 };
 
 // Patients API
@@ -612,6 +527,18 @@ export const apiAppointments = {
     data: { appointment_date: string; appointment_time: string; notes?: string }
   ) => put<{ appointment: any }>(`/appointments/${encodeURIComponent(id)}/reschedule`, data, token),
 
+  updateTriage: (
+    token: string,
+    id: string,
+    data: {
+      triage_level: string;
+      triage_symptoms?: string | string[];
+      symptom_duration?: string;
+      triage_notes?: string;
+      preferred_department?: string;
+    }
+  ) => put<{ appointment: any }>(`/appointments/${encodeURIComponent(id)}/triage`, data, token),
+
   cancel: (token: string, id: string, reason?: string) =>
     put<{ message: string }>(`/appointments/${encodeURIComponent(id)}/cancel`, { reason }, token),
 };
@@ -625,11 +552,17 @@ export const apiQueue = {
     return get<{ queue: any[] }>(`/queue${query ? `?${query}` : ''}`, token);
   },
 
+  getWaitingBoard: (token: string) =>
+    get<{ board: any[] }>('/queue/waiting-board', token),
+
   callNext: (token: string, doctor_id?: string) =>
     post<{ patient: any; sound: boolean }>('/queue/call-next', { doctor_id }, token),
 
   updateStatus: (token: string, id: string, status: string, notes?: string) =>
     put<{ queueItem: any }>(`/queue/${encodeURIComponent(id)}/status`, { status, notes }, token),
+
+  updatePriority: (token: string, id: string, priority: 'normal' | 'urgent') =>
+    put<{ queueItem: any }>(`/queue/${encodeURIComponent(id)}/priority`, { priority }, token),
 
   requeue: (token: string, id: string, note?: string) =>
     post<{ success: boolean; queueItem: any; message?: string }>(`/queue/${encodeURIComponent(id)}/requeue`, { note }, token),
@@ -645,7 +578,7 @@ export const apiQueue = {
 
   checkIn: (
     token: string,
-    data: { patient_id: string; doctor_id?: string; appointment_id?: string; department?: string }
+    data: { patient_id: string; doctor_id?: string; appointment_id?: string; department?: string; priority?: 'normal' | 'urgent' }
   ) => post<{ queueItem: any; token: string }>('/queue/check-in', data, token),
 };
 
@@ -669,10 +602,31 @@ export const apiTokens = {
 
 // Consultations API
 export const apiConsultations = {
-  create: (token: string, data: any) => post<{ consultationId: string }>('/consultations', data, token),
+  getAll: (token: string) => get<{ consultations: any[] }>('/consultations', token),
+
+  create: (token: string, data: any) =>
+    post<{ consultationId: string; consultation?: any }>('/consultations', data, token),
+
+  update: (token: string, id: string, data: any) =>
+    put<{ consultation: any }>(`/consultations/${encodeURIComponent(id)}`, data, token),
 
   getByPatient: (token: string, patientId: string) =>
     get<{ consultations: any[] }>(`/consultations/patient/${encodeURIComponent(patientId)}`, token),
+};
+
+// Notifications & Reception/Doctor Intercom API
+export const apiNotifications = {
+  getAll: (token: string) => get<{ notifications: any[]; unreadCount: number }>('/notifications', token),
+
+  markRead: (token: string, id: string) =>
+    put<{ success: boolean }>(`/notifications/${encodeURIComponent(id)}/read`, {}, token),
+
+  markAllRead: (token: string) => put<{ success: boolean }>('/notifications/read-all', {}, token),
+
+  sendMessage: (
+    token: string,
+    data: { recipient_role?: 'frontdesk' | 'doctor'; recipient_id?: string; title?: string; message: string }
+  ) => post<{ notification: any }>('/notifications/message', data, token),
 };
 
 // Dashboard API
@@ -690,20 +644,63 @@ export const apiResearch = {
 // Games API
 export const apiGames = {
   getScores: (token: string, game_id?: string) =>
-    get<{ scores: any[]; highScores: Record<string, number> }>(
+    get<{
+      scores: any[];
+      highScores: Record<string, number>;
+      playCounts?: Record<string, number>;
+      gamePoints?: number;
+      learningPoints?: number;
+      totalPoints?: number;
+      streakDays?: number;
+    }>(
       `/games/scores${game_id ? `?game_id=${encodeURIComponent(game_id)}` : ''}`,
       token
     ),
 
-  saveScore: (token: string, data: any) => post<{ pointsEarned: number }>('/games/save-score', data, token),
+  saveScore: (token: string, data: any) =>
+    post<{
+      pointsEarned: number;
+      totalPoints?: number;
+      gamePoints?: number;
+      learningPoints?: number;
+      streakDays?: number;
+    }>('/games/save-score', data, token),
 };
 
 // Learning API
 export const apiLearning = {
-  getProgress: (token: string) => get<{ progress: any[]; points: any }>('/learning/progress', token),
+  getProgress: (token: string) =>
+    get<{
+      progress: any[];
+      gameScores?: any[];
+      highScores?: Record<string, number>;
+      playCounts?: Record<string, number>;
+      points: any;
+    }>('/learning/progress', token),
 
   completeLesson: (token: string, data: any) =>
-    post<{ score: number; pointsEarned: number }>('/learning/complete-lesson', data, token),
+    post<{
+      score: number;
+      pointsEarned: number;
+      totalPoints?: number;
+      gamePoints?: number;
+      learningPoints?: number;
+      streakDays?: number;
+    }>('/learning/complete-lesson', data, token),
+
+  syncEngagement: (token: string, data: {
+    learning_points_delta?: number;
+    achievements?: Array<{ id: string; unlocked: boolean; dateUnlocked: string }>;
+    habits?: { date: string; completedIds: string[] };
+    mark_activity?: boolean;
+  }) =>
+    post<{
+      totalPoints: number;
+      gamePoints: number;
+      learningPoints: number;
+      streakDays: number;
+      activityDates: string[];
+    }>('/learning/sync-engagement', data, token),
 };
 
 // Text-to-Speech API (Project Vaani & Fallbacks)
@@ -736,7 +733,7 @@ export interface TtsStatusData {
 
 export interface TtsSynthesizeParams {
   text: string;
-  language: 'en' | 'hi' | 'mr' | 'bn';
+  language: string;
   speed?: number;
   voiceGender?: 'female' | 'male';
 }

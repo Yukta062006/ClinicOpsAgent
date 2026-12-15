@@ -201,6 +201,86 @@ function App() {
             </RoleProtectedRoute>
           }
         />
+        <Route
+          path="/doctor/schedule"
+          element={
+            <RoleProtectedRoute allowedRoles={['doctor']}>
+              <Layout>
+                <DoctorDashboard page="schedule" />
+              </Layout>
+            </RoleProtectedRoute>
+          }
+        />
+        <Route
+          path="/doctor/patients"
+          element={
+            <RoleProtectedRoute allowedRoles={['doctor']}>
+              <Layout>
+                <DoctorDashboard page="patients" />
+              </Layout>
+            </RoleProtectedRoute>
+          }
+        />
+        <Route
+          path="/doctor/queue"
+          element={
+            <RoleProtectedRoute allowedRoles={['doctor']}>
+              <Layout>
+                <QueueManagement />
+              </Layout>
+            </RoleProtectedRoute>
+          }
+        />
+        <Route
+          path="/doctor/consultation"
+          element={
+            <RoleProtectedRoute allowedRoles={['doctor']}>
+              <Layout>
+                <DoctorDashboard page="consultation" />
+              </Layout>
+            </RoleProtectedRoute>
+          }
+        />
+        <Route
+          path="/doctor/medical-history"
+          element={
+            <RoleProtectedRoute allowedRoles={['doctor']}>
+              <Layout>
+                <DoctorDashboard page="history" />
+              </Layout>
+            </RoleProtectedRoute>
+          }
+        />
+        <Route
+          path="/doctor/consultation-notes"
+          element={
+            <RoleProtectedRoute allowedRoles={['doctor']}>
+              <Layout>
+                <DoctorDashboard page="notes" />
+              </Layout>
+            </RoleProtectedRoute>
+          }
+        />
+        <Route
+          path="/doctor/completed-consultations"
+          element={
+            <RoleProtectedRoute allowedRoles={['doctor']}>
+              <Layout>
+                <DoctorDashboard page="completed" />
+              </Layout>
+            </RoleProtectedRoute>
+          }
+        />
+        <Route
+          path="/doctor/profile"
+          element={
+            <RoleProtectedRoute allowedRoles={['doctor']}>
+              <Layout>
+                <DoctorDashboard page="profile" />
+              </Layout>
+            </RoleProtectedRoute>
+          }
+        />
 
         {/* ========================================================= */}
         {/* 3. PATIENT WORKSPACE (patient only)                      */}
