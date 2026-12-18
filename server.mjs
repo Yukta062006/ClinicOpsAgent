@@ -47,8 +47,10 @@ const PASSWORD_MIN_LENGTH = 8;
  */
 function resolveSecret(envVar, fileName, label) {
   const fromEnv = process.env[envVar];
-  if (fromEnv && fromEnv.trim().length >= 32) return fromEnv.trim();
-  if (fromEnv) throw new Error(`${envVar} must be at least 32 characters`);
+  if (fromEnv) {
+    if (fromEnv.trim().length >= 32) return fromEnv.trim();
+    throw new Error(`${envVar} must be at least 32 characters`);
+  }
 
   const secretPath = path.resolve(process.cwd(), fileName);
   try {
@@ -59,7 +61,7 @@ function resolveSecret(envVar, fileName, label) {
   }
 
   if (isProduction) {
-    throw new Error(`${envVar} must be provided in production (${fileName} is not used)`);
+    throw new Error(`${envVar} must be provided in production. Set it as an environment variable in your deployment.`);
   }
 
   const generated = crypto.randomBytes(48).toString('hex');
@@ -90,13 +92,20 @@ const ALLOWED_ORIGINS = (process.env.CORS_ORIGINS || 'http://localhost:5173,http
   .split(',')
   .map((origin) => origin.trim())
   .filter(Boolean);
+const LOCAL_DEV_ORIGIN_RE = /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i;
 
 // Middleware
 app.disable('x-powered-by');
 app.use(
   cors({
     origin(origin, callback) {
-      if (!origin || ALLOWED_ORIGINS.includes(origin)) return callback(null, true);
+      if (
+        !origin ||
+        ALLOWED_ORIGINS.includes(origin) ||
+        (!process.env.CORS_ORIGINS && process.env.NODE_ENV !== 'production' && LOCAL_DEV_ORIGIN_RE.test(origin))
+      ) {
+        return callback(null, true);
+      }
       return callback(new Error(`Origin ${origin} is not allowed by CORS`));
     },
   })
@@ -5633,7 +5642,8 @@ app.use('/api', (req, res) => {
 app.use(express.static(path.join(__dirname, 'dist')));
 
 // Catch-all route to serve index.html for all non-API routes (Vercel SPA routing)
-app.get('*', (req, res) => {
+app.use((req, res, next) => {
+  if (req.method !== 'GET' && req.method !== 'HEAD') return next();
   res.sendFile(path.join(__dirname, 'dist', 'index.html'));
 });
 
