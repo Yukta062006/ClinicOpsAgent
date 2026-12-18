@@ -1,0 +1,26 @@
+services:
+  - type: web
+    name: clinicops-backend
+    env: node
+    buildCommand: npm install
+    startCommand: node server.mjs
+    envVars:
+      - key: PORT
+        value: 3001
+      - key: CORS_ORIGINS
+        sync: false
+        value: https://clinic-ops-agent.vercel.app,http://localhost:5173,http://localhost:4173,http://127.0.0.1:5173
+      - key: DATABASE_URL
+        sync: false
+      - key: DB_FILE
+        value: ./clinicops.db
+      - key: JWT_SECRET
+        generateValue: true
+      - key: PII_ENCRYPTION_KEY
+        generateValue: true
+      - key: ABDM_ENVIRONMENT
+        value: sandbox
+      - key: ABDM_CLIENT_ID
+        sync: false
+      - key: ABDM_CLIENT_SECRET
+        sync: false
