@@ -1,5 +1,6 @@
 // The Vite dev server proxies /api to the Express backend, so a relative base
 // works in development, preview and production without hardcoding localhost.
+// In production on Vercel, set VITE_API_BASE_URL to your deployed backend URL.
 const env = (import.meta as unknown as { env?: Record<string, string | undefined> }).env;
 const API_BASE_URL = env?.VITE_API_BASE_URL?.replace(/\/$/, '') || '/api';
 
