@@ -813,9 +813,12 @@ export async function announcePatientCalling(options: AnnouncePatientOptions): P
       audio.playbackRate = Math.max(0.5, Math.min(speed, 2.0));
       activeAudioElement = audio;
 
-      const engineName = res.data.engine === 'project-vaani-dhvaani-0.5'
-        ? 'Project Vaani (DhVaani-0.5 Female AI Voice)'
-        : 'Sarvam AI (Female AI Voice)';
+      // Check for OmniVoice engine (primary), fall back to Vaani/Sarvam detection
+      const engineName = res.data.engine === 'omnivoice'
+        ? 'OmniVoice (600+ Languages AI Voice)'
+        : res.data.engine === 'project-vaani-dhvaani-0.5'
+          ? 'Project Vaani (DhVaani-0.5 Female AI Voice)'
+          : 'Sarvam AI (Female AI Voice)';
 
       await new Promise<void>((resolve) => {
         audio.onended = () => {
@@ -829,6 +832,7 @@ export async function announcePatientCalling(options: AnnouncePatientOptions): P
           resolve();
         };
         audio.play().catch(() => {
+          activeAudioElement = null;
           fallbackWebSpeech(announcementText, language, speed, volume, onEnd);
           resolve();
         });

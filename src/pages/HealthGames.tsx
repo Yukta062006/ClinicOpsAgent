@@ -313,6 +313,62 @@ const quizGamesData: QuizGame[] = [
         points: 80
       }
     ]
+  },
+  {
+    id: 'sleep-basics',
+    title: 'Sleep Basics Quiz',
+    category: 'Rest & Recovery',
+    difficulty: 'Easy',
+    duration: '5 min',
+    description: 'Master restorative sleep duration, circadian rhythm cues, and healthy bedtime habits.',
+    icon: Moon,
+    questions: [
+      {
+        id: 1,
+        question: 'How many hours of sleep per night are generally recommended for most healthy adults?',
+        category: 'Sleep Duration',
+        options: [
+          { key: 'A', text: '4 to 5 hours' },
+          { key: 'B', text: '7 to 9 hours' },
+          { key: 'C', text: '11 to 12 hours' },
+          { key: 'D', text: '3 to 4 hours' }
+        ],
+        correctKey: 'B',
+        explanationTitle: 'Correct! 7–9 hours supports full recovery.',
+        explanationText: 'Consistent 7–9 hours of quality sleep sustains immune resilience, memory consolidation, and metabolic health.',
+        points: 80
+      },
+      {
+        id: 2,
+        question: 'Which evening habit best supports your natural circadian rhythm and melatonin release?',
+        category: 'Sleep Hygiene',
+        options: [
+          { key: 'A', text: 'Dimming screens 45–60 minutes before bed' },
+          { key: 'B', text: 'Drinking espresso right before sleeping' },
+          { key: 'C', text: 'Checking bright phone feeds in bed' },
+          { key: 'D', text: 'Changing bedtime by 4 hours nightly' }
+        ],
+        correctKey: 'A',
+        explanationTitle: 'Exactly right! Low light cues melatonin.',
+        explanationText: 'Reducing blue-light exposure before bedtime helps your brain transition smoothly into deep restorative sleep.',
+        points: 80
+      },
+      {
+        id: 3,
+        question: 'What is the most effective core routine for deeper, more predictable sleep?',
+        category: 'Circadian Rhythm',
+        options: [
+          { key: 'A', text: 'Keeping the same sleep and wake time every day' },
+          { key: 'B', text: 'Sleeping until noon only on Sundays' },
+          { key: 'C', text: 'Eating a heavy fried meal at midnight' },
+          { key: 'D', text: 'Exercising intensely 10 minutes before bed' }
+        ],
+        correctKey: 'A',
+        explanationTitle: 'Yes! Regular wake and sleep times anchor your clock.',
+        explanationText: 'A consistent schedule stabilizes circadian hormones, shortening the time it takes to fall asleep.',
+        points: 80
+      }
+    ]
   }
 ]
 
@@ -445,6 +501,20 @@ const ARCADE_GAMES: ArcadeGame[] = [
     icon: Pill
   },
   {
+    id: 'sleep-basics',
+    title: 'Sleep Basics Quiz',
+    category: 'Rest & Recovery',
+    difficulty: 'Easy',
+    duration: '5 min',
+    description: 'Test your knowledge of circadian rhythm, sleep hygiene, and restorative rest to earn Sleep Savvy.',
+    pointsLabel: 'Up to 290 pts',
+    art: 'habits',
+    tab: 'quiz',
+    quizId: 'sleep-basics',
+    bestKey: 'sleep-basics',
+    icon: Moon
+  },
+  {
     id: 'habit-challenge',
     title: 'Daily Habit Challenge',
     category: 'Healthy Routine',
@@ -489,6 +559,7 @@ export default function HealthGames() {
     retractPoints,
     achievements,
     unlockAchievement,
+    completeLesson,
     habits,
     toggleHabit,
     soundEnabled,
@@ -662,7 +733,17 @@ export default function HealthGames() {
 
     celebrateAchievement('1')
     if (perfect) celebrateAchievement('7')
-    if (activeQuiz.id === 'balanced-eating') celebrateAchievement('4')
+    if (activeQuiz.id === 'balanced-eating') {
+      celebrateAchievement('4')
+      completeLesson('4', accuracy)
+    } else if (activeQuiz.id === 'sleep-basics') {
+      celebrateAchievement('3')
+      completeLesson('2', accuracy)
+    } else if (activeQuiz.id === 'medicine-match') {
+      completeLesson('1', accuracy)
+    } else if (activeQuiz.id === 'anatomy') {
+      completeLesson('5', accuracy)
+    }
     maybeUnlockArcadeRegular(activeQuiz.id)
   }
 
@@ -821,17 +902,16 @@ export default function HealthGames() {
       }
 
       if (newCount === habitList.length) {
-        const bonus = awardPoints(25, {
-          uniqueKey: `habits-complete:${todayKey()}`,
-          gameId: 'habit-challenge',
-          reason: 'All daily habits completed'
+        const habitResult = recordGameResult('habit-challenge', 85, {
+          completed: true,
+          bonusPoints: 25,
+          bonusKey: `habits-complete:${todayKey()}`
         })
-        recordGameResult('habit-challenge', 85, { completed: true })
-        if (bonus > 0) {
+        if (habitResult.awarded > 0) {
           sfx('level')
           enqueueCelebration({
             type: 'level',
-            points: bonus,
+            points: habitResult.awarded,
             title: 'Daily goal complete!',
             subtitle: 'All six healthy habits checked today'
           })
@@ -860,6 +940,9 @@ export default function HealthGames() {
       title: reason,
       subtitle: `+${result.awarded || points} Game Points earned`
     })
+    if (gameKey === 'memory-match') {
+      celebrateAchievement('6')
+    }
     maybeUnlockArcadeRegular(gameKey)
   }
 
@@ -995,7 +1078,7 @@ export default function HealthGames() {
                 <p className={`text-[9px] font-bold mt-1 ${
                   achievement.unlocked ? 'text-emerald-700' : 'text-[#829489]'
                 }`}>
-                  {achievement.unlocked ? achievement.dateUnlocked : 'Locked'}
+                  {achievement.unlocked ? achievement.dateUnlocked : 'Locked'} • +{achievement.points} pts
                 </p>
               </div>
             </div>

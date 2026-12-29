@@ -1,5 +1,5 @@
 """
-FastAPI Server for Project Vaani TTS
+FastAPI Server for OmniVoice TTS
 ClinicOpsAgent Microservice
 
 Endpoints:
@@ -18,12 +18,14 @@ from dotenv import load_dotenv
 # Load local environment variables if present
 load_dotenv()
 
-from vaani_service import VaaniTTSManager, MODEL_ID, SUPPORTED_LANGUAGES
+from omnivoice_service import OmniVoiceManager, SUPPORTED_LANGUAGES
 
 app = FastAPI(
-    title="ClinicOpsAgent Project Vaani TTS Service",
-    description="Text-to-Speech API powered by ARTPARK-IISc/DhVaani-0.5",
-    version="1.0.0"
+    title="ClinicOpsAgent OmniVoice TTS Service",
+    description="Text-to-Speech API powered by k2-fsa/OmniVoice (600+ languages, 0.6B params)",
+    version="1.0.0",
+    docs_url=None,
+    redoc_url=None
 )
 
 # Allow requests from frontend and local Node.js proxy
@@ -35,7 +37,7 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-tts_manager = VaaniTTSManager.get_instance()
+tts_manager = OmniVoiceManager.get_instance()
 
 class SynthesizeRequest(BaseModel):
     text: str = Field(..., description="Text content to speak", min_length=1)
@@ -47,18 +49,20 @@ class SynthesizeResponse(BaseModel):
     success: bool
     audioBase64: Optional[str] = None
     format: str = "audio/wav"
-    engine: str = "project-vaani-dhvaani-0.5"
+    engine: str = "omnivoice"
     language: str = "en"
     sampling_rate: int = 24000
     message: Optional[str] = None
+    cached: Optional[bool] = None
+    generation_time_ms: Optional[int] = None
 
 @app.get("/")
 @app.get("/health")
 def health_check():
     return {
         "status": "online",
-        "service": "ClinicOpsAgent Project Vaani TTS",
-        "model": MODEL_ID,
+        "service": "ClinicOpsAgent OmniVoice TTS",
+        "model": "k2-fsa/OmniVoice",
         "is_model_loaded": tts_manager.is_loaded,
         "device": tts_manager.device
     }
@@ -66,14 +70,15 @@ def health_check():
 @app.get("/status")
 def get_status():
     return {
-        "model": MODEL_ID,
-        "architecture": "ZipVoice (123M flow-matching) with character tokenizer",
+        "model": "k2-fsa/OmniVoice",
+        "architecture": "Diffusion Language Model (0.6B params)",
         "is_loaded": tts_manager.is_loaded,
         "load_error": tts_manager.load_error,
         "device": tts_manager.device,
         "sampling_rate": tts_manager.sampling_rate,
         "supported_languages": SUPPORTED_LANGUAGES,
-        "has_hf_token": bool(os.environ.get("HF_TOKEN") or os.environ.get("HUGGINGFACE_TOKEN"))
+        "cache_stats": tts_manager.get_cache_stats(),
+        "note": "600+ languages supported including all Indian languages"
     }
 
 @app.post("/synthesize", response_model=SynthesizeResponse)
@@ -93,9 +98,11 @@ def synthesize_speech(payload: SynthesizeRequest):
             success=True,
             audioBase64=result["audioBase64"],
             format=result.get("format", "audio/wav"),
-            engine="project-vaani-dhvaani-0.5",
+            engine=result.get("engine", "omnivoice"),
             language=lang,
-            sampling_rate=result.get("sampling_rate", 24000)
+            sampling_rate=result.get("sampling_rate", 24000),
+            cached=result.get("cached", False),
+            generation_time_ms=result.get("generation_time_ms")
         )
     except Exception as e:
         # Return structured error so caller can gracefully fallback

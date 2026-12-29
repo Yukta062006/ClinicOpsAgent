@@ -2,13 +2,10 @@
   "buildCommand": "npm run build",
   "outputDirectory": "dist",
   "installCommand": "npm ci",
-  "env": {
-    "VITE_API_BASE_URL": "https://clinic-ops-agent.vercel.app"
-  },
   "rewrites": [
     {
-      "source": "/(.*)",
-      "destination": "/$1"
+      "source": "/((?!assets/|api/).*)",
+      "destination": "/index.html"
     }
   ],
   "headers": [

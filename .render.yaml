@@ -4,14 +4,12 @@ services:
     env: node
     buildCommand: npm install
     startCommand: node server.mjs
+    healthCheckPath: /api/health
     envVars:
-      - key: PORT
-        value: 3001
+      - key: NODE_ENV
+        value: production
       - key: CORS_ORIGINS
-        sync: false
         value: https://clinic-ops-agent.vercel.app,http://localhost:5173,http://localhost:4173,http://127.0.0.1:5173
-      - key: DATABASE_URL
-        sync: false
       - key: DB_FILE
         value: ./clinicops.db
       - key: JWT_SECRET
@@ -23,4 +21,8 @@ services:
       - key: ABDM_CLIENT_ID
         sync: false
       - key: ABDM_CLIENT_SECRET
+        sync: false
+      - key: OMNIVOICE_TTS_URL
+        sync: false
+      - key: SARVAM_API_KEY
         sync: false

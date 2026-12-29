@@ -19,12 +19,14 @@ function mockJsonResponse(body: unknown, status = 200) {
 }
 
 function BadgeTriggerHarness() {
-  const { completeLesson, unlockAchievement, achievements } = useData();
+  const { completeLesson, unlockAchievement, achievements, userPoints, learningPoints } = useData();
   const unlockedCount = achievements.filter((a) => a.unlocked).length;
 
   return (
     <div>
       <div data-testid="unlocked-count">{unlockedCount}</div>
+      <div data-testid="harness-total-points">{userPoints}</div>
+      <div data-testid="harness-learning-points">{learningPoints}</div>
       <button onClick={() => completeLesson('l1', 90)}>Complete First Lesson</button>
       <button onClick={() => unlockAchievement('4')}>Unlock Nutrition Explorer</button>
     </div>
@@ -134,6 +136,9 @@ describe('Excited Badge Unlock Popup with Blooper Celebration', () => {
     await waitFor(() => {
       expect(screen.getByTestId('unlocked-count').textContent).toBe('1');
       expect(screen.getByTestId('badge-celebration-popup')).toBeInTheDocument();
+      // Lesson l1 (90/5 = 18 pts) + First Step badge (100 pts) = 118 pts
+      expect(Number(screen.getByTestId('harness-total-points').textContent)).toBe(118);
+      expect(Number(screen.getByTestId('harness-learning-points').textContent)).toBe(118);
     });
 
     const popup = screen.getByTestId('badge-celebration-popup');

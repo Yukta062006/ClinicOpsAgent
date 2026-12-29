@@ -3,6 +3,7 @@ import cors from 'cors';
 import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
+import { spawn } from 'child_process';
 import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
 import Database from 'better-sqlite3';
@@ -40,6 +41,71 @@ const DB_FILE = process.env.DB_FILE || './clinicops.db';
 const RESET_CODE_TTL_MS = 15 * 60 * 1000;
 const PASSWORD_MIN_LENGTH = 8;
 
+// OmniVoice TTS backend management
+const OMNIVOICE_PORT = 8000;
+const OMNIVOICE_URL = process.env.OMNIVOICE_TTS_URL || `http://localhost:${OMNIVOICE_PORT}`;
+let omnivoiceProcess = null;
+
+function startOmniVoiceBackend() {
+  if (omnivoiceProcess) {
+    console.log('[OmniVoice] Backend already running');
+    return;
+  }
+  
+  const backendPath = path.resolve(__dirname, 'backend');
+  const venvPython = path.resolve(__dirname, 'venv', 'Scripts', 'python.exe');
+  const mainPy = path.resolve(backendPath, 'main.py');
+  
+  if (!fs.existsSync(mainPy)) {
+    console.warn('[OmniVoice] backend/main.py not found, skipping auto-start');
+    return;
+  }
+  
+  if (!fs.existsSync(venvPython)) {
+    console.warn('[OmniVoice] venv python not found at', venvPython);
+    return;
+  }
+  
+  console.log('[OmniVoice] Starting backend on port', OMNIVOICE_PORT);
+  
+  omnivoiceProcess = spawn(venvPython, ['-m', 'uvicorn', 'main:app', '--host', '0.0.0.0', '--port', String(OMNIVOICE_PORT)], {
+    cwd: backendPath,
+    env: { ...process.env, PORT: String(OMNIVOICE_PORT) },
+    stdio: ['pipe', 'pipe', 'pipe']
+  });
+  
+  omnivoiceProcess.stdout.on('data', (data) => {
+    console.log(`[OmniVoice] ${data.toString().trim()}`);
+  });
+  
+  omnivoiceProcess.stderr.on('data', (data) => {
+    console.error(`[OmniVoice] ERROR: ${data.toString().trim()}`);
+  });
+  
+  omnivoiceProcess.on('close', (code) => {
+    console.log(`[OmniVoice] Backend process exited with code ${code}`);
+    omnivoiceProcess = null;
+  });
+  
+  omnivoiceProcess.on('error', (err) => {
+    console.error('[OmniVoice] Failed to start backend:', err.message);
+    omnivoiceProcess = null;
+  });
+}
+
+function stopOmniVoiceBackend() {
+  if (omnivoiceProcess) {
+    console.log('[OmniVoice] Stopping backend...');
+    omnivoiceProcess.kill('SIGTERM');
+    omnivoiceProcess = null;
+  }
+}
+
+// Auto-start OmniVoice backend on startup (dev mode only, optional)
+if (!process.env.VITEST && NODE_ENV !== 'production' && process.env.OMNIVOICE_AUTO_START !== 'false') {
+  setTimeout(startOmniVoiceBackend, 1000); // Delay to allow Express to start first
+}
+
 /**
  * Secrets are read from the environment first. Outside production a local,
  * git-ignored key file is generated so sessions survive restarts without a
@@ -47,11 +113,12 @@ const PASSWORD_MIN_LENGTH = 8;
  */
 function resolveSecret(envVar, fileName, label) {
   const fromEnv = process.env[envVar];
-  if (fromEnv) {
-    if (fromEnv.trim().length >= 32) return fromEnv.trim();
+  if (fromEnv && fromEnv.trim().length >= 32) return fromEnv.trim();
+  if (fromEnv && fromEnv.trim().length > 0) {
     throw new Error(`${envVar} must be at least 32 characters`);
   }
 
+  // On Render, check for a local secret file that might have been generated
   const secretPath = path.resolve(process.cwd(), fileName);
   try {
     const existing = fs.readFileSync(secretPath, 'utf8').trim();
@@ -60,8 +127,18 @@ function resolveSecret(envVar, fileName, label) {
     // fall through to generation
   }
 
+  // If we're in production and no secret is found, check if we should generate
+  // a local file. This allows Render deployments to work without manually
+  // setting secrets (they'll be regenerated on each deploy - acceptable for testing).
   if (isProduction) {
-    throw new Error(`${envVar} must be provided in production. Set it as an environment variable in your deployment.`);
+    const generated = crypto.randomBytes(48).toString('hex');
+    try {
+      fs.writeFileSync(secretPath, generated, { mode: 0o600 });
+      console.warn(`[clinicops] generated a local ${label} and stored it in ${fileName} for this deployment.`);
+      return generated;
+    } catch (e) {
+      throw new Error(`${envVar} must be provided in production. Set it as an environment variable or ensure write permissions.`);
+    }
   }
 
   const generated = crypto.randomBytes(48).toString('hex');
@@ -88,9 +165,12 @@ const ABHA_PROOF_TTL = '10m';
 const ABHA_PROOF_AUDIENCE = 'abha-registration';
 
 
-const ALLOWED_ORIGINS = (process.env.CORS_ORIGINS || 'http://localhost:5173,http://localhost:4173,http://127.0.0.1:5173')
+const ALLOWED_ORIGINS = (
+  process.env.CORS_ORIGINS ||
+  'https://clinic-ops-agent.vercel.app,http://localhost:5173,http://localhost:4173,http://127.0.0.1:5173'
+)
   .split(',')
-  .map((origin) => origin.trim())
+  .map((origin) => origin.trim().replace(/\/+$/, ''))
   .filter(Boolean);
 const LOCAL_DEV_ORIGIN_RE = /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i;
 
@@ -99,10 +179,11 @@ app.disable('x-powered-by');
 app.use(
   cors({
     origin(origin, callback) {
+      const normalizedOrigin = origin ? origin.replace(/\/+$/, '') : '';
       if (
         !origin ||
-        ALLOWED_ORIGINS.includes(origin) ||
-        (!process.env.CORS_ORIGINS && process.env.NODE_ENV !== 'production' && LOCAL_DEV_ORIGIN_RE.test(origin))
+        ALLOWED_ORIGINS.includes(normalizedOrigin) ||
+        (!process.env.CORS_ORIGINS && process.env.NODE_ENV !== 'production' && LOCAL_DEV_ORIGIN_RE.test(normalizedOrigin))
       ) {
         return callback(null, true);
       }
@@ -5388,7 +5469,7 @@ app.post('/api/learning/sync-engagement', authenticateToken, rateLimit({ label: 
   }
 });
 
-// ============ TEXT-TO-SPEECH (PROJECT VAANI & FALLBACKS) ============
+// ============ TEXT-TO-SPEECH (OmniVoice PRIMARY, Vaani & Sarvam FALLBACKS) ============
 const TTS_CACHE_MAX_ENTRIES = 100;
 const ttsAudioCache = new Map();
 let ttsCacheHits = 0;
@@ -5406,24 +5487,56 @@ app.get('/api/tts/status', async (req, res) => {
   const vaaniUrl = process.env.VAANI_TTS_URL || 'http://localhost:8000';
   let vaaniOnline = false;
   let vaaniModelLoaded = false;
+  let omnivoiceOnline = false;
+  let omnivoiceModelLoaded = false;
+  let omnivoiceDevice = 'cpu';
+
+  // Check OmniVoice status (primary)
   try {
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 1500);
-    const r = await fetch(`${vaaniUrl}/health`, { signal: controller.signal });
+    const r = await fetch(`${OMNIVOICE_URL}/health`, { signal: controller.signal });
     clearTimeout(timeout);
     if (r.ok) {
-      vaaniOnline = true;
       const data = await r.json().catch(() => ({}));
-      vaaniModelLoaded = Boolean(data.is_model_loaded);
+      const serviceName = String(data.service || '').toLowerCase();
+      if (!serviceName.includes('vaani')) {
+        omnivoiceOnline = true;
+        omnivoiceModelLoaded = Boolean(data.is_model_loaded);
+        omnivoiceDevice = data.device || 'cpu';
+      }
     }
   } catch {
-    vaaniOnline = false;
+    omnivoiceOnline = false;
+  }
+
+  // Check Project Vaani only when configured separately or OmniVoice isn't on the same port
+  if (process.env.VAANI_TTS_URL || !omnivoiceOnline) {
+    try {
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 1500);
+      const r = await fetch(`${vaaniUrl}/health`, { signal: controller.signal });
+      clearTimeout(timeout);
+      if (r.ok) {
+        const data = await r.json().catch(() => ({}));
+        const serviceName = String(data.service || '').toLowerCase();
+        if (!serviceName.includes('omnivoice')) {
+          vaaniOnline = true;
+          vaaniModelLoaded = Boolean(data.is_model_loaded);
+        }
+      }
+    } catch {
+      vaaniOnline = false;
+    }
   }
 
   const sarvamConfigured = Boolean(process.env.SARVAM_API_KEY && process.env.SARVAM_API_KEY.trim());
 
+  // Determine active engine based on availability (OmniVoice first)
   let activeEngine = 'web-speech-api';
-  if (vaaniOnline && vaaniModelLoaded) {
+  if (omnivoiceOnline && omnivoiceModelLoaded) {
+    activeEngine = 'omnivoice';
+  } else if (vaaniOnline && vaaniModelLoaded) {
     activeEngine = 'project-vaani-dhvaani-0.5';
   } else if (sarvamConfigured) {
     activeEngine = 'sarvam-ai-fallback';
@@ -5433,6 +5546,16 @@ app.get('/api/tts/status', async (req, res) => {
     success: true,
     data: {
       activeEngine,
+      omnivoice: {
+        model: 'k2-fsa/OmniVoice',
+        architecture: 'Diffusion Language Model (0.6B params)',
+        samplingRate: 24000,
+        languages: ['en', 'hi', 'mr', 'bn', 'te', 'ta', 'gu', 'kn', 'ml', 'pa', 'or', 'as', 'ur', 'sa', 'ne', 'si', 'fa', 'ar'],
+        isOnline: omnivoiceOnline,
+        isModelLoaded: omnivoiceModelLoaded,
+        serviceUrl: OMNIVOICE_URL,
+        device: omnivoiceDevice,
+      },
       vaani: {
         model: 'ARTPARK-IISc/DhVaani-0.5',
         architecture: 'ZipVoice (123M flow-matching) with Indic character tokenizer',
@@ -5507,8 +5630,52 @@ app.post('/api/tts/synthesize', async (req, res) => {
 
     ttsCacheMisses++;
 
-    // 1. Try Project Vaani (DhVaani-0.5) service
+    // 1. Try OmniVoice (primary) - k2-fsa/OmniVoice
+    const omnivoiceUrl = process.env.OMNIVOICE_TTS_URL || 'http://localhost:8000';
+    try {
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 8000); // Longer timeout for OmniVoice inference
+      const omnivoiceResponse = await fetch(`${omnivoiceUrl}/synthesize`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          text: text.trim(),
+          language: safeLang,
+          speed: safeSpeed,
+          reference_gender: voiceGender,
+        }),
+        signal: controller.signal,
+      });
+      clearTimeout(timeout);
+
+      if (omnivoiceResponse.ok) {
+        const omnivoiceData = await omnivoiceResponse.json();
+        if (omnivoiceData && omnivoiceData.audioBase64) {
+          setTtsCache(cacheKey, {
+            audioBase64: omnivoiceData.audioBase64,
+            format: omnivoiceData.format || 'audio/wav',
+            engine: 'omnivoice',
+          });
+          return res.json({
+            success: true,
+            data: {
+              audioBase64: omnivoiceData.audioBase64,
+              format: omnivoiceData.format || 'audio/wav',
+              engine: 'omnivoice',
+              fromCache: false,
+              language: safeLang,
+              generation_time_ms: omnivoiceData.generation_time_ms,
+            },
+          });
+        }
+      }
+    } catch {
+      // OmniVoice service offline or timed out; proceed to fallback
+    }
+
+    // 2. Try Project Vaani (DhVaani-0.5) service when configured separately
     const vaaniUrl = process.env.VAANI_TTS_URL || 'http://localhost:8000';
+    if (process.env.VAANI_TTS_URL || vaaniUrl !== omnivoiceUrl) {
     try {
       const controller = new AbortController();
       const timeout = setTimeout(() => controller.abort(), 6000);
@@ -5548,8 +5715,9 @@ app.post('/api/tts/synthesize', async (req, res) => {
     } catch {
       // Vaani service offline or timed out; proceed to fallback
     }
+    }
 
-    // 2. Try Sarvam AI fallback if configured
+    // 3. Try Sarvam AI fallback if configured
     if (process.env.SARVAM_API_KEY && process.env.SARVAM_API_KEY.trim()) {
       try {
         const sarvamLangMap = {
@@ -5611,13 +5779,13 @@ app.post('/api/tts/synthesize', async (req, res) => {
       }
     }
 
-    // 3. Fallback to client-side Web Speech API
+    // 4. Fallback to client-side Web Speech API
     return res.json({
       success: true,
       data: {
         useWebSpeech: true,
         engine: 'web-speech-api',
-        message: 'Project Vaani model server offline. Falling back to browser Speech Synthesis.',
+        message: 'No TTS backend available. Falling back to browser Speech Synthesis.',
         language: safeLang,
       },
     });
@@ -5661,10 +5829,24 @@ app.use((error, req, res, next) => {
 
 // Start server when executed directly (skipped during Vitest imports)
 if (!process.env.VITEST) {
-  app.listen(PORT, () => {
+  app.listen(PORT, '0.0.0.0', () => {
     console.log(`Server running on http://localhost:${PORT}`);
   });
-  process.stdin.resume();
+  
+  // Handle process exit to cleanup child processes
+  process.on('exit', () => {
+    stopOmniVoiceBackend();
+  });
+  
+  process.on('SIGINT', () => {
+    stopOmniVoiceBackend();
+    process.exit(0);
+  });
+  
+  process.on('SIGTERM', () => {
+    stopOmniVoiceBackend();
+    process.exit(0);
+  });
 }
 
 export { app, db, abdm };

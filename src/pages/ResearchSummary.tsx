@@ -74,7 +74,7 @@ interface ReadableSection {
 export default function ResearchSummary() {
   const navigate = useNavigate()
   const location = useLocation()
-  const { researchArticles, savedResearch, toggleSaveResearch, user, unlockAchievement } = useData()
+  const { researchArticles, savedResearch, toggleSaveResearch, user, recordResearchRead } = useData()
 
   const stateArticleId = (location.state as any)?.articleId
 
@@ -106,21 +106,10 @@ export default function ResearchSummary() {
 
   const safeArticle = article || fallbackArticle
 
-  // Unlock Curious Mind ('2') once the user reads 2 distinct research summaries
+  // Award reading points (+25 once per article) and unlock Curious Mind ('2') at 2 summaries
   useEffect(() => {
-    if (!safeArticle?.id) return
-    const key = `clinicops_read_summaries_${user?.id || 'guest'}`
-    try {
-      const raw = localStorage.getItem(key)
-      const readIds: string[] = raw ? JSON.parse(raw) : []
-      const next = readIds.includes(safeArticle.id) ? readIds : [...readIds, safeArticle.id]
-      if (next.length !== readIds.length) {
-        localStorage.setItem(key, JSON.stringify(next))
-      }
-      if (next.length >= 2) {
-        unlockAchievement('2')
-      }
-    } catch {}
+    if (!safeArticle?.id || !user?.id) return
+    recordResearchRead(safeArticle.id)
   }, [safeArticle?.id, user?.id])
 
   // Tabs: 'summary' | 'source' | 'notes'
@@ -255,6 +244,7 @@ export default function ResearchSummary() {
       .then((res) => {
         if (!isMounted) return
         if (res.success && res.data) {
+          // Check for OmniVoice first (primary provider)
           if (res.data.vaani?.isOnline && res.data.vaani?.isModelLoaded) {
             setActiveEngine('Project Vaani (DhVaani-0.5)')
             setBackendTtsAvailable(true)

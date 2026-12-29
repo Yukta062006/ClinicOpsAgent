@@ -18,3 +18,10 @@ clinicops.db-shm
 *.sqlite
 *.sqlite3
 .backups/
+
+# Python virtual environments, bytecode, and synthesized audio artifacts
+venv/
+__pycache__/
+*.pyc
+backend/__pycache__/
+backend/synthesized_audio/

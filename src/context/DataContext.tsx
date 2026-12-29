@@ -2967,10 +2967,19 @@ export function DataProvider({ children }: { children: ReactNode }) {
     if (willComplete) {
       const earned = awardPoints(habit.points, { uniqueKey: ledgerKey, reason: habit.label });
       if (token) {
+        const seq = ++pointsSyncSeqRef.current;
         void apiLearning.syncEngagement(token, {
           learning_points_delta: earned,
           habits: { date: todayKey(), completedIds },
           mark_activity: earned > 0,
+        }).then((res) => {
+          if (res.success && res.data && seq === pointsSyncSeqRef.current) {
+            userPointsRef.current = res.data.totalPoints;
+            setUserPoints(res.data.totalPoints);
+            setGamePoints(res.data.gamePoints);
+            setLearningPoints(res.data.learningPoints);
+            setUserStreak(res.data.streakDays);
+          }
         });
       }
       return { completed: true, pointsEarned: earned };
@@ -2978,9 +2987,18 @@ export function DataProvider({ children }: { children: ReactNode }) {
 
     const retracted = retractPoints(habit.points, ledgerKey);
     if (token) {
+      const seq = ++pointsSyncSeqRef.current;
       void apiLearning.syncEngagement(token, {
         learning_points_delta: -retracted,
         habits: { date: todayKey(), completedIds },
+      }).then((res) => {
+        if (res.success && res.data && seq === pointsSyncSeqRef.current) {
+          userPointsRef.current = res.data.totalPoints;
+          setUserPoints(res.data.totalPoints);
+          setGamePoints(res.data.gamePoints);
+          setLearningPoints(res.data.learningPoints);
+          setUserStreak(res.data.streakDays);
+        }
       });
     }
     return { completed: false, pointsEarned: -retracted };

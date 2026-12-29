@@ -1,8 +1,14 @@
 // The Vite dev server proxies /api to the Express backend, so a relative base
 // works in development, preview and production without hardcoding localhost.
-// In production on Vercel, set VITE_API_BASE_URL to your deployed backend URL.
-const env = (import.meta as unknown as { env?: Record<string, string | undefined> }).env;
-const API_BASE_URL = env?.VITE_API_BASE_URL?.replace(/\/$/, '') || '/api';
+// In production on Vercel, set VITE_API_BASE_URL to your deployed backend URL
+// (e.g. https://clinicopsagent.onrender.com or .../api).
+export function resolveApiBaseUrl(rawBaseUrl?: string): string {
+  const trimmed = rawBaseUrl?.trim().replace(/\/+$/, '');
+  if (!trimmed) return '/api';
+  return trimmed.endsWith('/api') ? trimmed : `${trimmed}/api`;
+}
+
+const API_BASE_URL = resolveApiBaseUrl(import.meta.env.VITE_API_BASE_URL);
 
 export interface ApiResponse<T> {
   success: boolean;
@@ -704,9 +710,19 @@ export const apiLearning = {
     }>('/learning/sync-engagement', data, token),
 };
 
-// Text-to-Speech API (Project Vaani & Fallbacks)
+// Text-to-Speech API (OmniVoice Primary, Vaani Sarvam as Fallback)
 export interface TtsStatusData {
   activeEngine: string;
+  omnivoice: {
+    model: string;
+    architecture: string;
+    samplingRate: number;
+    languages: string[];
+    isOnline: boolean;
+    isModelLoaded: boolean;
+    serviceUrl: string;
+    device: string;
+  };
   vaani: {
     model: string;
     architecture: string;
